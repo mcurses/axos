@@ -2495,9 +2495,10 @@ export class Hub {
     queue?: boolean; // accepted and ignored since 0.18.0: mail to a role always waits
     deliver_at?: number; // a scheduled send: held until then, then sent as a new message to the addresses as they resolve then
     scheduled_at?: number; // internal: the send that comes from a schedule
+    check?: boolean; // only resolve the addresses: nothing is stored, delivered or recorded as a message
   }): { id: number; duplicate: boolean; delivered_to: string[]; waiting_for_role: string[]; not_sent: { to: string; reason: string }[]; unattended: string[] } {
     this.requireActorInProject(actor, input.project);
-    if (input.deliver_at !== undefined) return this.schedule(actor, input);
+    if (input.deliver_at !== undefined && !input.check) return this.schedule(actor, input);
     if (input.to_person && !(input.to?.length === 1 && input.to[0]!.startsWith("human:") && !(actor.kind === "agent" && actor.as))) {
       throw new AxosError("from a folder outside every project only one person can be addressed (human:<name>)");
     }
@@ -2641,6 +2642,7 @@ export class Hub {
       if (notSent.length === 1) throw new AxosError(notSent[0]!.reason);
       throw new AxosError(notSent.length ? notSent.map((x) => `${x.to}: ${x.reason}`).join("\n") : "nobody to deliver to (the only recipient was yourself)");
     }
+    if (input.check) return { id: 0, duplicate: false, delivered_to: [], waiting_for_role: [], not_sent: notSent, unattended: [] };
 
     // A note or status to a whole project is news, not a call: it waits for each session's next step.
     // Written by someone other than the sender: a script, or a client without a session, speaking for a role.

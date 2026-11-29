@@ -885,6 +885,14 @@ test("scripts: axos send and axos inbox as a named script; speaking for a role a
     const doc = JSON.parse(js.out) as { id: number; result: string };
     expect(doc.id).toBeGreaterThan(0);
     expect(doc.result).toContain(`Sent message ${doc.id}`);
+    // --check (vigil, 2026-11-29): resolves without sending; a role the project lacks fails with send's reason.
+    const before = (hub.db.query("SELECT COUNT(*) AS n FROM messages").get() as { n: number }).n;
+    const ok = await cli(tokens.dev3!, "send", "--check", "--name", "vigil", "--to", "role:supervisor");
+    expect([ok.code, ok.out, ok.err]).toEqual([0, "", ""]);
+    const bad = await cli(tokens.dev3!, "send", "--check", "--name", "vigil", "--to", "role:maintainer", "--json");
+    expect(bad.code).toBe(1);
+    expect(JSON.parse(bad.out)).toMatchObject({ ok: false, reason: expect.stringContaining("no role 'maintainer'") });
+    expect((hub.db.query("SELECT COUNT(*) AS n FROM messages").get() as { n: number }).n).toBe(before);
     // axos ask and axos asks (the fleet strip and the desk, 3617): a script asks, both sides list it as JSON.
     const asked = await cli(tokens.dev3!, "ask", "--name", "desk-check", "--human", "alice", "--question", "Rerun the nightly?",
       "--option", "rerun", "--option", "skip", "--default", "skip", "--deadline-minutes", "60", "--kind", "decide", "--recommend", "rerun", "--json");

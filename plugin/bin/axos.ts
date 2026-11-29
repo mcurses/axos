@@ -17,6 +17,7 @@
 //                        for a landing script, after a successful push: tells AXOS what is now on the branch, so every
 //                        session subscribed to one of those commits (or to the branch) gets a message
 //   axos send --name <script> --to <address> --summary <s> [--body <text>|-] [--as <role>]
+//   axos send --check --name <script> --to <address>   sends nothing: exit 0 when the address resolves from here
 //   axos inbox --name <script> [--as <role>] [--json] [--ack]
 //                        for a script (timer, sensor, CI step): send and read as a named script of this machine, or
 //                        for a role a session here holds
@@ -1046,8 +1047,15 @@ async function sendCmd(args: string[]): Promise<void> {
   const name = opt("--name"), project = opt("--project"), as = opt("--as"), to = opt("--to"), summary = opt("--summary");
   const type = opt("--type"), priority = opt("--priority"), re = opt("--re"), dedupe = opt("--dedupe"), deliverAt = opt("--deliver-at");
   let body = opt("--body");
-  const asJson = scriptOpts(args).flag("--json");
-  if (args.length) throw new Error(`unknown arguments: ${args.join(" ")}\nusage: axos send --name <script> (--to <address>[,…] | --re <id>) --summary <s> [--body <text>|-] [--type <t>] [--priority low|normal|high] [--as <role>] [--project <p>] [--dedupe <key>] [--deliver-at <ISO time with offset>] [--json]`);
+  const asJson = scriptOpts(args).flag("--json"), check = scriptOpts(args).flag("--check");
+  if (args.length) throw new Error(`unknown arguments: ${args.join(" ")}\nusage: axos send --name <script> (--to <address>[,…] | --re <id>) --summary <s> [--body <text>|-] [--type <t>] [--priority low|normal|high] [--as <role>] [--project <p>] [--dedupe <key>] [--deliver-at <ISO time with offset>] [--json]\n       axos send --check --name <script> --to <address>[,…] [--as <role>] [--project <p>] [--json]   sends nothing: exit 0 when every address resolves from here, else 1 with the reason`);
+  if (check) {
+    if (!to) throw new Error("--check needs --to <address>");
+    const text = await scriptHub(name, project).call("send", { to: to.split(",").map((x) => x.trim()).filter(Boolean), check: true, ...(as ? { as } : {}) })
+      .catch((e: Error) => { if (asJson) { console.log(JSON.stringify({ ok: false, reason: e.message })); process.exit(1); } throw e; });
+    if (asJson) console.log(JSON.stringify({ ok: true, result: text }));
+    return;
+  }
   if (body === "-") body = await new Response(Bun.stdin.stream()).text();
   const hub = scriptHub(name, project);
   const out = (text: string) => {
@@ -2016,7 +2024,9 @@ const HELP: Record<string, string> = {
   send: `axos send --name <script> (--to <address>[,…] | --re <id>) --summary <s> [--body <text>|-] [--type <t>] [--priority low|normal|high] [--as <role>] [--project <p>] [--dedupe <key>] [--deliver-at <time>] [--json]
   For scripts (a timer, a CI step): sends as a named script of this machine, whose replies wait for axos inbox.
   A person sends from their page (Send). Addresses: role:<role>, session:<name>, human:<name>, project.
-  A role is a mailbox one session holds at a time; it outlives the session, so mail to it waits for the next holder.`,
+  A role is a mailbox one session holds at a time; it outlives the session, so mail to it waits for the next holder.
+  --check: sends nothing. Exit 0 when every --to address resolves from this folder's project, else exit 1 with the
+  reason a send would give ("no role 'x' in 'p'"). --json prints {"ok": true|false, "result"|"reason"}.`,
   asks: `axos asks [--json] [--all] | axos asks --name <script> [--json] [--all] [--project <p>]
   Open questions: with no --name, those put to you (this machine's person) in all your projects, as your page shows them;
   with --name, those that script asked (--all: its settled ones too). --json prints {"human", "asks": [{id, project,

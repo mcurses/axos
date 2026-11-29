@@ -215,13 +215,14 @@ export function buildMcpServer(hub: Hub, agent: AgentRow, conn: Connection = {},
       dedupe_key: z.string().optional().describe("Sending twice with the same key delivers once"),
       deliver_at: z.string().optional().describe("Send later: an ISO 8601 time with its offset (2026-11-04T18:00+01:00), at most 30 days ahead. The hub holds it and sends it then to the addresses as they resolve then (a role to whoever holds it then), so it reaches its reader with this machine closed. cancel_send cancels it"),
       quotes_human: z.boolean().optional().describe("The body is what your human typed to this session, verbatim, as whole lines of one prompt (the summary, if given, one of those lines); the plugin compares it with their recent prompts. Readers see quotes-human=<name> and weigh it as your word; the message stays yours"),
+      check: z.boolean().optional().describe("Only check whether the addresses resolve from here: nothing is sent; an address that does not resolve fails with the reason a send would give"),
       as: asArg,
     }, ["queue"]),
   }, tool(({ as, ...a }) => {
     // A reply may name the project of the message it answers; across a link it is still sent from this session's own.
     const across = a.re !== undefined && a.project && conn.project && hub.projectId(a.project, hub.linkedProjects(conn.project));
     const body = a.body ?? "";
-    const summary = a.summary ?? (body.trim().split("\n")[0]!.trim().length <= 300 ? body.trim().split("\n")[0]!.trim() : "");
+    const summary = a.summary ?? (a.check ? "check" : body.trim().split("\n")[0]!.trim().length <= 300 ? body.trim().split("\n")[0]!.trim() : "");
     const to = a.to === undefined ? undefined : Array.isArray(a.to) ? a.to : [a.to];
     // From a folder that belongs to no project, a person can still be reached: through the project the two share
     // (the pair project an invite made, else any). Nothing else works from such a folder.
@@ -237,6 +238,10 @@ export function buildMcpServer(hub: Hub, agent: AgentRow, conn: Connection = {},
       if (Number.isNaN(deliverAt)) throw new AxosError("deliver_at is not a time (ISO 8601, e.g. 2026-11-04T18:00+01:00)");
     }
     const r = hub.send({ ...actor, as }, { ...a, deliver_at: deliverAt, type: a.type ?? "note", summary, project: sentIn, to, to_person: !!viaPerson });
+    if (a.check) {
+      if (r.not_sent.length) throw new AxosError(r.not_sent.map((x) => `${x.to}: ${x.reason}`).join("\n"));
+      return `Resolves from ${hub.projectName(sentIn)}: ${(to ?? [`re ${a.re}`]).join(", ")}. Nothing was sent.`;
+    }
     if (r.duplicate) return `Already sent as message ${r.id}; not sent again.`;
     if (deliverAt !== undefined && !r.delivered_to.length && !r.waiting_for_role.length && r.unattended[0]?.startsWith("Scheduled")) return `Held as message ${r.id}. ${r.unattended[0]}`;
     const parts = [`Sent message ${r.id} (${body ? `summary and a ${body.length}-character body` : "summary only, no body"}).`];
