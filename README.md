@@ -63,7 +63,7 @@ docker compose up -d            # Caddy gets the TLS certificate
 docker compose exec axos axos init ana
 ```
 
-`axos init` prints two links, each once: your page (it logs this browser in; other devices log in from it under Humans →
+`axos init` prints two links, each once: your page (it logs this browser in; other devices log in from it under People →
 Add device) and a join link for your first machine. A project for your repo: `docker compose exec axos axos project add
 ana/parser` (or, from Claude Code in the repo, "connect this folder to AXOS"). On each machine that runs agents, install [bun](https://bun.sh) and the plugin, then join:
 
