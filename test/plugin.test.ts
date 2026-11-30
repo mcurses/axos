@@ -178,3 +178,22 @@ describe("ringsFor: which event frames wake a session", () => {
     expect(plugin.ringsFor(": beat")).toBe(false);
   });
 });
+
+describe("hooks inside a subagent", () => {
+  test("a subagent's tool call (agent_id set) collects no mail: the session's own next step does", async () => {
+    const d = mkdtempSync(join(tmpdir(), "axos-subagent-"));
+    writeFileSync(join(d, "token"), "t\n");
+    writeFileSync(join(d, "config.json"), JSON.stringify({ url: "http://127.0.0.1:9", token_file: join(d, "token"), folders: [{ path: d, project: "alice/shop" }] }));
+    const run = async (input: Record<string, unknown>) => {
+      const p = Bun.spawn(["bun", join(import.meta.dir, "..", "plugin", "bin", "axos.ts"), "hook", "tool"],
+        { cwd: d, env: { ...process.env, AXOS_CONFIG: join(d, "config.json"), XDG_STATE_HOME: d, TMPDIR: d }, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+      p.stdin.write(JSON.stringify(input));
+      p.stdin.end();
+      return (await new Response(p.stdout).text()).trim();
+    };
+    const sid = "5aba5aba-1111-2222-3333-444444444444";
+    expect(await run({ session_id: sid, cwd: d, agent_id: "a1b2c3", agent_type: "general-purpose" })).toBe("");
+    // The same call from the main conversation does reach for the hub (here: unreachable, said once).
+    expect(await run({ session_id: sid, cwd: d })).toContain("unreachable");
+  });
+});

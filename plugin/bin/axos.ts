@@ -541,7 +541,10 @@ function wakeupOffText(): string {
 
 async function hook(kind: string): Promise<void> {
   const input = (await Bun.stdin.json().catch(() => ({}))) as { session_id?: string; cwd?: string; stop_hook_active?: boolean; session_title?: string; prompt?: string;
-    error?: string; error_details?: string; last_assistant_message?: string };
+    error?: string; error_details?: string; last_assistant_message?: string; agent_id?: string };
+  // A subagent's tool calls fire the same hooks (with agent_id): mail picked up there would land in the subagent's
+  // context, not its session's conversation, so the session's own next step collects it (2026-11-30).
+  if (input.agent_id && kind === "tool") return;
   const id = identity(input.session_id, input.cwd, input.session_title);
   // Only a person's prompts are recorded: a headless run (the owner tick, scripts) sets AXOS_NO_PROMPT_LOG.
   if (kind === "prompt" && id && !id.quiet && id.project && typeof input.prompt === "string" && !process.env.AXOS_NO_PROMPT_LOG &&
