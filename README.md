@@ -63,7 +63,7 @@ docker compose up -d            # Caddy gets the TLS certificate
 docker compose exec axos axos init ana
 ```
 
-`axos init` prints two links, each once: your page (it logs this browser in; other devices log in from it under People →
+`axos init` prints two links, each once: your page (it logs this browser in; other devices log in from it under Humans →
 Add device) and a join link for your first machine. A project for your repo: `docker compose exec axos axos project add
 ana/parser` (or, from Claude Code in the repo, "connect this folder to AXOS"). On each machine that runs agents, install [bun](https://bun.sh) and the plugin, then join:
 
@@ -78,7 +78,7 @@ Opened in a browser, a join link shows these steps. It works once, within 7 days
 directly, so no token travels through chat or mail. For another machine of yours or for a friend:
 
 ```bash
-docker compose exec axos axos invite --human ana                 # another machine of yours (or People → Add device)
+docker compose exec axos axos invite --human ana                 # another machine of yours (or Humans → Add device)
 docker compose exec axos axos invite ana/parser --human ben      # Ben, straight into ana/parser; or from your page: the project's "Share with… someone new"
 ```
 

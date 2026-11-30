@@ -440,13 +440,13 @@ async function handleMe(hub: Hub, req: Request, agent: AgentRow): Promise<Respon
       case "machine-rename": hub.renameMachine(human, str("name"), str("to").toLowerCase()); return json({ said: [`Renamed machine ${str("name")} to ${str("to").toLowerCase()}.`] });
       // Revoking frees the machine's roles: from another machine that would skip the human's yes on a takeover
       // (security review 2026-11-03, F2). It is the page's, where the human is.
-      case "machine-revoke": return json({ error: `revoke ${str("name") || "a machine"} on your page (People, Your machines): from a machine, a session could free another machine's roles` }, 400);
+      case "machine-revoke": return json({ error: `revoke ${str("name") || "a machine"} on your page (Humans, Your machines): from a machine, a session could free another machine's roles` }, 400);
       case "login-link": {
         // From a machine only a read-only login: a full one could answer the human's questions (a takeover's among
         // them) for any session on the machine (security review 2026-11-03, F1). A browser or phone logs in from the page.
         const l = hub.createLoginLink(human, 600, { readOnly: true });
         return json({ said: [`A read-only login for a program (it reads your page's state, nothing else), within 10 minutes, once: ${base}/ui/login/${l.token}`,
-          "A browser or phone logs in from your page (People, Add device), not from here."], link: `${base}/ui/login/${l.token}` });
+          "A browser or phone logs in from your page (Humans, Add device), not from here."], link: `${base}/ui/login/${l.token}` });
       }
       case "invite": {
         const name = str("person").toLowerCase();

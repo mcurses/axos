@@ -1630,7 +1630,7 @@ const NOT_SET_UP = `AXOS is not set up on this machine (${CONFIG_PATH} or the to
 // Bare `axos`: where am I, in words.
 async function status(): Promise<void> {
   const c = config();
-  if (!c) return console.log("AXOS is not set up on this machine. With an invite link: axos join <link>. The person who runs your hub makes one on their page (People, Invite).");
+  if (!c) return console.log("AXOS is not set up on this machine. With an invite link: axos join <link>. The person who runs your hub makes one on their page (Humans, Invite).");
   const t = token(c);
   if (!t) return console.log(`AXOS: ${c.url}, but this machine has no token (${tokenPath(c)}). axos join <link> sets it up.`);
   const here = projectOf(c, process.cwd());
@@ -1694,8 +1694,8 @@ async function machineCmd(args: string[]): Promise<void> {
   }
   if (sub === "add" && rest.length === 0) return say(await mePost(c, t, { op: "machine-add" }));
   if (sub === "rename" && rest.length === 2) return say(await mePost(c, t, { op: "machine-rename", name: rest[0], to: rest[1] }));
-  if (sub === "revoke") throw new Error("revoke a machine on your page (People, Your machines): from a machine, a session could free another machine's roles");
-  throw new Error("usage: axos machine [list] | add | rename <name> <new name>   (revoke one on your page: People, Your machines)");
+  if (sub === "revoke") throw new Error("revoke a machine on your page (Humans, Your machines): from a machine, a session could free another machine's roles");
+  throw new Error("usage: axos machine [list] | add | rename <name> <new name>   (revoke one on your page: Humans, Your machines)");
 }
 
 async function personCmd(args: string[]): Promise<void> {
@@ -1993,7 +1993,7 @@ const HELP: Record<string, string> = {
   Says where you are: the hub, you, your page's address, this folder's project, your projects and your machines.`,
   join: `axos join <invite link> [--name <this machine>] [--force]
   Sets this machine up: a machine is one computer of yours with its own token, and every Claude Code or Codex window on it
-  is a session. The invite link comes from the person who runs your hub (their page, People, Invite). --force replaces
+  is a session. The invite link comes from the person who runs your hub (their page, Humans, Invite). --force replaces
   a token that was revoked.`,
   use: `axos use [<project>] [--new [<name>]] [--remote <name>] [--here] [--move] | axos use --none
   Connects this folder to a project, so every session started here joins it. A project is what sessions talk in: its
@@ -2005,7 +2005,7 @@ const HELP: Record<string, string> = {
   project only when they accept on their page. share adds a person to a project you own; join asks its owner to let you in.`,
   machine: `axos machine [list] | add | rename <name> <new name>
   Your machines: computers with a token of yours. add prints a link that sets up another one. Revoking one is done on
-  your page (People, Your machines), where you see which is which.`,
+  your page (Humans, Your machines), where you see which is which.`,
   person: `axos person invite <name> [--project <project>]
   Invites someone to the hub (its operator only): prints a link for them, valid 7 days. With --project they join that project.`,
   "login-link": `axos login-link

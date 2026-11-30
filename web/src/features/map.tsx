@@ -35,7 +35,7 @@ function ProjectNode({ data }: NodeProps<FlowNode<ProjectData>>) {
         {data.sessions.length > 3 && <p className="text-muted-foreground">+{data.sessions.length - 3} more sessions</p>}
         {!data.sessions.length && <p className="text-muted-foreground">Ready for your first agent.</p>}
       </div>
-      <div className="map-project-people"><span className="eyebrow">People</span><span title={data.humans.join(", ")} className="truncate">{data.humans.includes(data.me) ? "You" : ""}{others.length ? `${data.humans.includes(data.me) ? " + " : ""}${others.length === 1 ? others[0] : `${others.length} others`}` : ""}</span></div>
+      <div className="map-project-people"><span className="eyebrow">Humans</span><span title={data.humans.join(", ")} className="truncate">{data.humans.includes(data.me) ? "You" : ""}{others.length ? `${data.humans.includes(data.me) ? " + " : ""}${others.length === 1 ? others[0] : `${others.length} others`}` : ""}</span></div>
     </Node>
   );
 }
