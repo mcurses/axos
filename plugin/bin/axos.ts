@@ -591,7 +591,7 @@ async function hook(kind: string): Promise<void> {
   if (kind === "stop" && input.stop_hook_active) return;
   let context = "";
   try {
-    const r = await hookCall(id, kind === "end" ? "end" : kind === "start" ? "start" : "check", kind === "stop");
+    const r = await hookCall(id, kind === "end" ? "end" : kind === "start" ? "start" : "check", kind === "stop", kind === "prompt" ? { prompt: true } : {});
     // A refused token is not an outage: say it at session start, where a person can act on it.
     if (r.error === "token") context = kind === "start" ? `The AXOS hub (${id.c.url}) refused this machine's token: it was revoked or is wrong. AXOS is off here until your user asks the person who runs the hub for a new invite link and runs axos join --force <link>.` : "";
     else context = r.context ?? "";

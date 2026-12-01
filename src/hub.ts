@@ -1572,7 +1572,8 @@ export class Hub {
     const d = this.dark(holder);
     // Plain "away" for another person: no seen-age, which a heartbeating session would give away (review 2026-11-19, 1).
     if (d) return viewer === undefined || this.humanOfHolder(holder) === viewer ? darkText(d) : "away";
-    if (this.streams.has(holder)) return "connected";
+    // Connected but not woken by messages: it reads at its next prompt, which a sender should know (2026-12-01).
+    if (this.streams.has(holder)) return this.session(holder)?.wakes === 0 && (viewer === undefined || this.humanOfHolder(holder) === viewer) ? "connected, reads at its next prompt" : "connected";
     const seen = `seen ${ago(this.lastSeen(holder), this.now())}`;
     return this.isOnline(holder) ? seen : `away, ${seen}`;
   }
@@ -1705,6 +1706,26 @@ export class Hub {
     }
     this.db.query("UPDATE roles SET holder = ?, since = ? WHERE project = ? AND role = ?").run(key, this.now(), s.project, role);
     this.event(`session:${key}`, "role.claimed", s.project, { role, auto: true, ...(prev ? { from: prev } : {}) });
+    this.emit(`session:${key}`, { kind: "role" });
+  }
+
+  // The person typed in this session. Their main seat in its project follows them there when its holder is another of
+  // their sessions that messages cannot wake: that holder reads only when typed in, so mail left with it waits while
+  // they work next door (2026-12-01: two tabs of one workspace passed the seat between them on every reconnect, and a
+  // request sat four hours with the tab nobody was typing in).
+  prompted(key: string): void {
+    const s = this.session(key);
+    if (!s?.project || s.kind !== "session" || s.ended_at !== null || !s.hooked_at) return;
+    const human = this.humanOfHolder(key)!;
+    const role = mainRole(human);
+    const prev = (this.db.query("SELECT holder FROM roles WHERE project = ? AND role = ?").get(s.project, role) as { holder: string | null } | null)?.holder ?? null;
+    if (!prev || prev === key) return this.takeMain(key);
+    const h = this.session(prev);
+    // Same machine only: there a session could take it with claim_role anyway; from another machine a takeover stays the
+    // person's own yes.
+    if (!h || h.wakes !== 0 || this.humanOfHolder(prev) !== human || prev.split("#")[0] !== key.split("#")[0]) return;
+    this.db.query("UPDATE roles SET holder = ?, since = ? WHERE project = ? AND role = ?").run(key, this.now(), s.project, role);
+    this.event(`session:${key}`, "role.claimed", s.project, { role, auto: true, prompted: true, from: prev });
     this.emit(`session:${key}`, { kind: "role" });
   }
 
@@ -2769,7 +2790,7 @@ export class Hub {
     const outsideRole = (r: string) => { const p = r.slice(5, r.lastIndexOf("/")); return p !== input.project && !this.linkedProjects(input.project).includes(p); };
     const holderText = (r: string) => {
       const h = this.roleHolder(r)!;
-      if (masked.has(r) || outsideRole(r)) return this.canRead(h) ? "connected" : "away";
+      if (masked.has(r) || outsideRole(r)) return this.canRead(h) ? (this.session(h)?.wakes === 0 && this.humanOfHolder(h) === human ? "connected, reads at its next prompt" : "connected") : "away";
       return `${this.labelFor(h, human, r.slice(5).split("/")[0] !== input.project)}, ${this.whereabouts(h, human)}`;
     };
     // A role nobody is reading right now (vacant, or its holder away): the mail waits, and the sender is told so, with

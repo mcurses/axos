@@ -4,7 +4,7 @@ This is the contract between a hub and a client. The Claude Code plugin is one c
 script can be another. Everything here is derived from the hub's code (`src/server.ts`, `src/mcp.ts`, `src/hub.ts`,
 `src/render.ts`, `src/version.ts`). Settings are in [CONFIG.md](CONFIG.md).
 
-Current numbers: hub release `0.31.2`, protocol `1`.
+Current numbers: hub release `0.31.3`, protocol `1`.
 
 A client needs only HTTP and JSON. The minimum is a bearer token and `POST /mcp`. Sessions, hooks and the event
 stream are optional extras that make messages arrive without polling.
@@ -462,6 +462,9 @@ JSON, at most 65536 characters (`413`, or `400` if it is not JSON).
 session (or a role it holds) has sent a later message is then left unshown, so it does not hold the turn open; the
 next `check` shows it. So is a `low`-priority message.
 
+`prompt: true` on a `check` (the plugin's UserPromptSubmit hook, since plugin 0.24.8) says the person typed in this session;
+the main seat may follow (below).
+
 Response: `{"context": "<text>", "labels": [...]}` with 200. `""` means nothing to show. `labels` (start and check, in a
 project): the roles the session holds there as its terminal tab shows them, its own main seat as `main` and first, at
 most four, each at most 24 characters; the plugin writes them to a meum tab (`meum tab labels …`) when they change.
@@ -716,7 +719,8 @@ the sender in its own project.
 **The main seat.** Every person in a project has a main seat there: the role `main.<human>`, defined by the hub (a
 client cannot define a role named `main` or `main.<anything>`). That person's first session in the project that reports through the plugin's hooks holds it (a client that only uses the
 tools, such as a background program, never takes it); it passes by itself only from a holder that ended or is away (not seen for the online window on the same machine, for
-an hour from another), and only to a session of the same person; otherwise `claim_role main` moves it (an online
+an hour from another), and only to a session of the same person. It also follows the person's prompt: when they type in another session of theirs
+on the same machine in the project while the holder is one that messages cannot wake (its event stream said `wakes=0`), the seat moves to where they type (since 0.31.3). Otherwise `claim_role main` moves it (an online
 holder: as any takeover). `role:main` and `claim_role main` mean the sender's own; another person's is
 `role:main.<name>`, and `claim_role` refuses another person's main seat, vacant or held. An `ask`, `request`, `review` or `handoff` to the project address reaches each person through
 their main seat while it is online and is not the sender, instead of through all their sessions; a person without an

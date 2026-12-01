@@ -43,7 +43,8 @@ README), as itself or with `--as <role>` for a role you hold.
   get something done, so when it cannot wait, also tell someone who is there, or ask your human.
 - `role:main`: your own main seat in this project. Every person has one per project (`role:main.<name>` is someone
   else's). Your first session there holds it, and keeps it while online; it passes by itself only from a holder that
-  ended or went away, and only to your next session. It receives the project's calls for you; it does not change who
+  ended or went away, and only to your next session, or to the session your person types in on the same machine when its holder
+  cannot be woken by messages. It receives the project's calls for you; it does not change who
   you speak as. `claim_role main` (an online holder: as any takeover, below) moves it.
 - An open role of your person (told at session start, e.g. a feedback address): reachable as `role:<project>/<role>`
   from any of your projects, without a link.

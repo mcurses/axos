@@ -190,7 +190,7 @@ async function handleHook(hub: Hub, req: Request, agent: AgentRow, conn: Connect
   if (raw.length > 65_536) return json({ error: "hook body too large" }, 413);
   let parsed: unknown = {};
   try { parsed = JSON.parse(raw || "{}") ?? {}; } catch { return json({ error: "hook body is not JSON" }, 400); }
-  const body = parsed as { event?: string; stop?: boolean; wake?: boolean; error?: string; text?: string; roles?: (string | { role: string; reason?: string; description?: string })[]; roles_managed?: boolean };
+  const body = parsed as { event?: string; stop?: boolean; wake?: boolean; prompt?: boolean; error?: string; text?: string; roles?: (string | { role: string; reason?: string; description?: string })[]; roles_managed?: boolean };
   const session = conn.session;
   hub.hooked(session);
   if (body.event === "failure") {
@@ -332,6 +332,8 @@ async function handleHook(hub: Hub, req: Request, agent: AgentRow, conn: Connect
         return json({ context: show([lines.join("\n"), msgs].filter(Boolean).join("\n\n")), labels: hub.tabLabels(session, p) });
       }
       case "check": {
+        // A prompt: the person is typing here, and their main seat may follow (hub.prompted).
+        if (body.prompt === true) hub.prompted(session);
         const notes = conn.project ? syncRoles(conn.project) : [];
         return json({ context: show([notes.join("\n"), pending()].filter(Boolean).join("\n\n")), ...(conn.project ? { labels: hub.tabLabels(session, conn.project) } : {}) });
       }

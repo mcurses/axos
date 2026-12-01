@@ -2369,6 +2369,36 @@ describe("mailboxes nobody reads", () => {
     expect(hub.rolesHeldBy(`session:${bot}`, SHOP)).not.toContain("main.alice");
   });
 
+  test("the main seat follows its person's prompt from a holder that messages cannot wake, not from one they can", () => {
+    const P = hub.addProject("alice/twotabs");
+    const holder = () => hub.roles(P).find((r) => r.role === "main.alice")?.holder ?? null;
+    const one = opened(DEV3, { client_session: "t1t1t1t1-0000-0000-0000-000000000000", project: P, name: "tab-one" });
+    const two = opened(DEV3, { client_session: "t2t2t2t2-0000-0000-0000-000000000000", project: P, name: "tab-two" });
+    expect(holder()).toBe(one);
+    hub.streamOpened(one, false);
+    hub.send(A, note(["role:alice/twotabs/main.alice"], "file three tickets"));
+    // Typed in the other tab: the seat moves there, and its next check shows the waiting mail.
+    hub.prompted(two);
+    expect(holder()).toBe(two);
+    expect(hub.rolesHeldBy(`session:${two}`, P)).toContain("main.alice");
+    expect(hub.inbox(`role:${P}/main.alice`).map((m) => m.summary)).toContain("file three tickets");
+    // Not from another machine of the same person: a takeover there stays the person's yes.
+    hub.streamOpened(two, false);
+    const far = opened(DEV1, { client_session: "t3t3t3t3-0000-0000-0000-000000000000", project: P, name: "tab-far" });
+    expect(hub.session(far)?.project).toBe(P);
+    hub.prompted(far);
+    expect(holder()).toBe(two);
+    hub.streamClosed(two, false);
+    // A holder that wakes on messages keeps it.
+    hub.streamOpened(two, true);
+    hub.prompted(one);
+    expect(holder()).toBe(two);
+    // The sender learns that a holder without the wake reads at its next prompt.
+    hub.streamClosed(two, true);
+    hub.streamOpened(two, false);
+    expect(hub.send(A, note(["role:alice/twotabs/main.alice"], "and one more")).delivered_to.join(" ")).toMatch(/connected, reads at its next prompt/);
+  });
+
   test("a program without hooks does not take a main seat, and passes it to the person's first session with hooks", () => {
     const db = (hub as unknown as { db: { query(s: string): { run(...a: unknown[]): unknown } } }).db;
     const P = hub.addProject("alice/hookless");
