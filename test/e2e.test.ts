@@ -219,6 +219,7 @@ test("presence tells a session that wakes from one that only listens; an older p
     headers: { Authorization: `Bearer ${tokens.dev3}`, "x-axos-session": "aaaa0005-1111-2222-3333-444444444444", "x-axos-project": "shop", "x-axos-client": client },
   })).json()) as { context: string }).context;
   // Only at start, addressed to the agent (never in a check, which the wake-up channel shows to the person).
+  expect(await hook("plugin/0.1.0", { wake: true })).not.toContain("newer AXOS plugin");
   expect(await hook("plugin/0.1.0")).not.toContain("newer AXOS plugin");
   expect(await hook("plugin/0.1.0", { event: "start" })).toContain(`a newer AXOS plugin (${PLUGIN}) exists than the one this session runs (0.1.0). Tell your human once`);
   expect(await hook("plugin/0.1.0", { event: "start" })).not.toContain("newer AXOS plugin");
@@ -357,6 +358,12 @@ test("the plugin's hooks: start orients in a few lines, check shows new messages
   expect(listed).toContain("- role:alice/shop/frontend-coordinator (nobody holds it): when \u201ca canvas 'or' toolbar change\u201d: \u201cSend the branch here; it gets reviewed.\u201d");
   expect(listed).not.toMatch(/prj_|agt_/);
   await hook("cccccccc-1111-2222-3333-444444444444", "shop-yy", { event: "end" });
+  // A session whose start hook never reached the hub gets the start text, list included, with its first check; once.
+  const late = await hook("dddddddd-1111-2222-3333-444444444444", "shop-xx", { event: "check", prompt: true });
+  expect(late.context).toContain("shop-xx (alice/dev3#dddddddd) in project alice/shop");
+  expect(late.context).toContain("alice keeps a list of who handles what");
+  expect((await hook("dddddddd-1111-2222-3333-444444444444", "shop-xx", { event: "check" })).context).toBe("");
+  await hook("dddddddd-1111-2222-3333-444444444444", "shop-xx", { event: "end" });
   // A line proposed for an existing role, a main seat included, leaves the role as it is.
   hub.defineRole(SHOP, "main.alice", "alice's main seat", true);
   expect((await call(dev1, "define_role", { role: "main.alice", entry: "Decisions for alice go here.", when: "only alice can decide it" })).text).toContain("waits on alice's page");

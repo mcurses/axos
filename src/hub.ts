@@ -1731,10 +1731,13 @@ export class Hub {
 
   // The session reached the hub through the plugin's hooks: the first time it is marked, and it may take its person's
   // main seat (the connect that opened it came before, and could not).
-  hooked(key: string): void {
-    if (!this.session(key)) return;
+  // Returns true on the first: the caller then knows no earlier hook, the start one included, reached the hub.
+  hooked(key: string): boolean {
+    if (!this.session(key)) return false;
     // Once: later hooks find it marked and cost one indexed update.
-    if (this.db.query("UPDATE sessions SET hooked_at = ? WHERE key = ? AND hooked_at IS NULL").run(this.now(), key).changes) this.takeMain(key);
+    if (!this.db.query("UPDATE sessions SET hooked_at = ? WHERE key = ? AND hooked_at IS NULL").run(this.now(), key).changes) return false;
+    this.takeMain(key);
+    return true;
   }
 
   // A new session hands itself the notes its human left for the next session in its project (not its own notes).

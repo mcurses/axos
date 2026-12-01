@@ -192,7 +192,7 @@ async function handleHook(hub: Hub, req: Request, agent: AgentRow, conn: Connect
   try { parsed = JSON.parse(raw || "{}") ?? {}; } catch { return json({ error: "hook body is not JSON" }, 400); }
   const body = parsed as { event?: string; stop?: boolean; wake?: boolean; prompt?: boolean; error?: string; text?: string; roles?: (string | { role: string; reason?: string; description?: string })[]; roles_managed?: boolean };
   const session = conn.session;
-  hub.hooked(session);
+  const firstHook = hub.hooked(session);
   if (body.event === "failure") {
     hub.turnFailed(session, typeof body.error === "string" ? body.error : "unknown", typeof body.text === "string" ? body.text.slice(0, 500) : "");
     return json({ context: "" });
@@ -289,7 +289,12 @@ async function handleHook(hub: Hub, req: Request, agent: AgentRow, conn: Connect
   };
   try {
     const show = (s: string) => hub.display(s, { agent: agent.id });
-    switch (body.event) {
+    // A session whose start hook never reached the hub (it timed out, or the hub was away) gets the start text with its
+    // first check instead, so it still learns who it is and its person's who-handles-what list (2026-12-01). Not in a
+    // wake-up: that text goes to the channel, which the person sees.
+    // A prompt: the person typed here, and their main seat may follow (hub.prompted).
+    if (body.event === "check" && body.prompt === true) hub.prompted(session);
+    switch (body.event === "check" && firstHook && conn.project && !body.stop && !body.wake ? "start" : body.event) {
       case "start": {
         const p = conn.project;
         if (!p) return json({ context: "" });
@@ -332,8 +337,6 @@ async function handleHook(hub: Hub, req: Request, agent: AgentRow, conn: Connect
         return json({ context: show([lines.join("\n"), msgs].filter(Boolean).join("\n\n")), labels: hub.tabLabels(session, p) });
       }
       case "check": {
-        // A prompt: the person is typing here, and their main seat may follow (hub.prompted).
-        if (body.prompt === true) hub.prompted(session);
         const notes = conn.project ? syncRoles(conn.project) : [];
         return json({ context: show([notes.join("\n"), pending()].filter(Boolean).join("\n\n")), ...(conn.project ? { labels: hub.tabLabels(session, conn.project) } : {}) });
       }
