@@ -217,6 +217,8 @@ const MAX_IMAGES = 4; // per question
 const MAX_UNCLAIMED = 8; // uploads per agent not yet on a question
 const IMAGES_KEPT_MS = 30 * 86_400_000;
 const UNCLAIMED_KEPT_MS = 3_600_000;
+// Mail older than this and still not shown counts as unread: in the health numbers, the undelivered report and presence.
+const UNREAD_AFTER_MS = 3_600_000;
 const ANSWERED_ON_PHONE_MS = 86_400_000;
 const INVITE_TTL_S = 7 * 86_400; // an invite link lives a week (the operator's choice, 2026-10-31), or until withdrawn
 const MAX_OPEN_INVITES = 5; // per person, from the page
@@ -1542,7 +1544,7 @@ export class Hub {
     const r = this.db.query(
       `SELECT COALESCE(SUM(d.shown_at IS NOT NULL OR (d.acked_at IS NOT NULL AND COALESCE(d.outcome, '') <> 'expired')), 0) AS read,
               COALESCE(SUM(m.created_at < ?), 0) AS old
-         FROM deliveries d JOIN messages m ON m.id = d.message_id WHERE d.recipient = ?`).get(this.now() - 3_600_000, `session:${key}`) as { read: number; old: number };
+         FROM deliveries d JOIN messages m ON m.id = d.message_id WHERE d.recipient = ?`).get(this.now() - UNREAD_AFTER_MS, `session:${key}`) as { read: number; old: number };
     if (r.read || !r.old) return false;
     return !!this.db.query("SELECT 1 FROM messages WHERE sender = ? OR sent_by = ? LIMIT 1").get(`session:${key}`, `session:${key}`);
   }
@@ -1700,7 +1702,7 @@ export class Hub {
       const noReader = this.neverReads(prev) || !this.session(prev)?.hooked_at || (!this.session(prev)?.framed_at && !!this.db.query(
         `SELECT 1 FROM deliveries d JOIN messages m ON m.id = d.message_id
           WHERE d.recipient = ? AND d.acked_at IS NULL AND d.shown_at IS NULL AND m.created_at < ? LIMIT 1`,
-      ).get(`role:${s.project}/${role}`, this.now() - 3_600_000));
+      ).get(`role:${s.project}/${role}`, this.now() - UNREAD_AFTER_MS));
       const gone = (this.session(prev)?.ended_at ?? null) !== null || (!this.isOnline(prev) && (!otherMachine || this.silentFor(prev, CROSS_MACHINE_AWAY_MS))) || noReader;
       if (!gone || this.humanOfHolder(prev) !== this.humanOfHolder(key)) return;
     }
@@ -3975,7 +3977,7 @@ export class Hub {
   // ---------------------------------------------------------------- health
 
   // The product's own measure: did messages reach a reader, and where does mail wait with nobody to read it. The owner
-  // reads it (`axos health`), every brief cites it, and the owner's tick wakes a session on it. Window: since `since`.
+  // reads it (`axos health`). Window: since `since`.
   health(since: number) {
     // A read: no sweep here. The admin CLI has no phone notifier, and a sweep there would mark a reminder as sent
     // without pushing it (architecture review 2026-10-30-b, finding 4).
@@ -3999,7 +4001,7 @@ export class Hub {
     const stuck_all = all<{ key: string; name: string | null; project: string; wakes: number | null; last_seen: number; n: number; oldest: number }>(
       `SELECT s.key, s.name, s.project, s.wakes, s.last_seen, COUNT(*) AS n, MIN(m.created_at) AS oldest FROM deliveries d
          JOIN messages m ON m.id = d.message_id JOIN sessions s ON 'session:' || s.key = d.recipient
-        WHERE d.acked_at IS NULL AND d.shown_at IS NULL AND s.ended_at IS NULL AND m.created_at < ? GROUP BY s.key ORDER BY oldest`, t - 3_600_000)
+        WHERE d.acked_at IS NULL AND d.shown_at IS NULL AND s.ended_at IS NULL AND m.created_at < ? GROUP BY s.key ORDER BY oldest`, t - UNREAD_AFTER_MS)
       .map((s) => ({ ...s, label: this.label(`session:${s.key}`, true) }));
     // Dormant sessions with mail are apart: a window that is gone, not a delivery that failed (it ends after 7 days).
     const stuck_sessions = stuck_all.filter((s) => !this.dormant(s));
@@ -4082,7 +4084,7 @@ export class Hub {
          FROM deliveries d JOIN messages m ON m.id = d.message_id
         WHERE m.created_at >= ? AND m.created_at < ? AND d.shown_at IS NULL
           AND (d.acked_at IS NULL OR d.outcome = 'expired')
-        ORDER BY m.created_at, d.recipient`).all(since, t - 3_600_000) as
+        ORDER BY m.created_at, d.recipient`).all(since, t - UNREAD_AFTER_MS) as
       { id: number; recipient: string; via: string; outcome: string | null; acked_at: number | null; project: string; sender: string; sender_human: string | null;
         sent_by: string | null; type: string; priority: string; created_at: number; re: number | null }[];
     const kindOf = (address: string) => {

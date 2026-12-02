@@ -61,7 +61,7 @@ README), as itself or with `--as <role>` for a role you hold.
   not to the project again, unless you also give `to`.
 - `human:<name>`: a person; it shows on their AXOS page, and reaches their phone when you are another person's
   session. From a folder that belongs to no project you can still send to a person you share a project with ("tell
-  max hello"): leave `project` out; the reply reaches this session. Use `ask_human` for questions.
+  alice hello"): leave `project` out; the reply reaches this session. Use `ask_human` for questions.
 - `next`: for the next session of your human in this project: one that started within the last 30 minutes gets it at
   once, otherwise it is held for the first that starts. Before a restart or at the end of a long piece of work, leave
   where things stand here instead of in a local memory file.
