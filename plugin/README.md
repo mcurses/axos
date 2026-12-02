@@ -184,27 +184,20 @@ When a message arrives for that session, the bridge runs `codex queue`, which st
 fixed line telling it to read its inbox; Codex then reads the message through its AXOS tools. Messages in quick
 succession make one nudge. No message text passes through the bridge. Stop it with Ctrl-C when you close Codex.
 
-## Roles on a meum tab
+## The outlet: a session's roles to a program of yours
 
-Inside a meum tab (`$MEUM_TAB` set, meum's CLI found: `$MEUM_CLI`, the PATH, or the app), the hooks write the
-session's roles as the tab's labels (`meum tab labels main reviewer`, or `none`), from the hub's view, whenever they
-change: the main seat taken at start, a claim, a release, a takeover. Best effort, one second at most; it never fails
-a hook.
+With `outlet` in the config (a shell command), the hooks run it whenever the roles a session holds change, from the
+hub's view: the main seat taken at start, a claim, a release, a takeover. It gets one JSON object on stdin,
 
-When a session takes a role that another session on the same Mac held, it also takes that role off the other session's
-tab (`meum tab labels … --tab <tab>`), since the session that lost it may sit idle for hours. For that the plugin keeps
-the labels it last wrote on each tab, one small file per tab under `~/.config/axos/tabs/` (shared by every profile;
-records older than a week are ignored).
+```json
+{"event": "check", "session": "<Claude session id>", "project": "<project>", "labels": ["main", "reviewer"]}
+```
 
-## The hub's board in vinea
-
-For the hub's operator: `axos board connect` shows the hub's health on a vinea board (whether
-messages reach a reader, sessions present per machine, roles with mail and nobody reading, open questions). It applies
-the plugin's `board.json` with the `vinea` command to `<you>/<hub>/axos` (or `--board <owner>/<project>/<board>`),
-pushes the numbers once, and records the board in the config; `axos board feed` pushes once more, `axos board
-disconnect` stops the feed (the board stays in vinea). A process that runs anyway feeds it every few minutes (the
-repo's `contrib/vinea-bridge.ts` does); widgets turn grey when the feed stops. AXOS only runs `vinea`: vinea's address
-and token stay in vinea's config.
+and the session's environment as it is, so a terminal that can label its tabs can show each session's roles on its tab.
+`labels` are the roles as the tab shows them: the session's own main seat as `main` and first, at most four, each at
+most 24 characters; `[]` when it holds none. At session start it runs even when nothing changed. Best effort: one
+second at most, and it never fails a hook; a non-zero exit makes the plugin send the same list again at the next
+change.
 
 ## Waking a Claude background session
 
@@ -231,7 +224,6 @@ stopped and removed and the resume tried again, three times at most. A working s
 | `AXOS_CLIENT` | `mcp` | `codex` when `axos codex` started the proxy: the launcher holds the bell, the proxy does not. |
 | `AXOS_CODEX` | `codex` | The Codex executable; default `codex`. |
 | `AXOS_MCP_RETRIES`, `AXOS_MCP_RETRY_MS` | `mcp` | How often (default 10) and how far apart (default 2000 ms) the handshake and the tool list are retried while the hub is unreachable at a session's start, before they are answered from the copy of the last start. |
-| `AXOS_VINEA` | `board` | The vinea command for the hub's board; default `vinea` on the PATH. |
 | `AXOS_WAKES` | `mcp` | `1` or `0`: tell the hub whether this host wakes on messages, instead of detecting it from the `claude` command line. |
 | `AXOS_BELL_SETTLE_MS` | `mcp` | How long the bell waits for a burst of messages to settle before ringing; default 1500. |
 | `AXOS_NO_PROMPT_LOG` | `hook prompt` | Set in headless runs: no prompt is recorded, so nothing fed to the run can be quoted as a person's words. |

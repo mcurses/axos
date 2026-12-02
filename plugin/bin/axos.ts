@@ -56,7 +56,7 @@ interface Config {
   folders?: FolderRule[];
   check_every_s?: number; // how often PostToolUse looks for new messages during a long turn
   admin_ssh?: string; // the ssh host of the hub's server: `axos admin …` runs `axos …` there (the hub's admin command)
-  board?: { id: string; every_s: number }; // the hub's health board in a dashboard app (axos board connect), fed every every_s
+  outlet?: string; // a command run with {event, session, project, labels} on stdin when a session's roles change
 }
 
 const HOME = homedir();
@@ -451,72 +451,22 @@ export function headless(args: string | null): boolean {
   return args !== null && /(^|\s)(-p|--print)(\s|$)/.test(args);
 }
 
-// A terminal app's tab labels (`meum tab labels <a> <b>… | none`): best effort, a one-second budget, never failing the hook.
-// Only inside that app's tab ($MEUM_TAB) with its CLI present. Returns what is now written (the old list when it failed).
-// At session start it writes even when unchanged: the app may have lost the chips, and the cache is stale after a resume or
-// compaction (ruled through the suite owner 3613).
-async function meumLabels(labels: string[], last: string[] | undefined, force = false, own?: { session: string; project: string }): Promise<string[] | undefined> {
-  const tab = process.env.MEUM_TAB;
-  if (!tab) return last;
+// The person's outlet (config `outlet`): a command run with one JSON object on stdin when the roles the session holds
+// change, so that, say, a terminal can label the session's tab. Best effort: a one-second budget, never failing the
+// hook. Returns what the outlet now has (the old list when it failed). At session start it runs even when unchanged:
+// the receiver may have lost them, and the cache is stale after a resume or compaction.
+async function toOutlet(cmd: string | undefined, labels: string[], last: string[] | undefined, start: boolean, session: string, project: string | null): Promise<string[] | undefined> {
+  if (!cmd) return last;
   const want = labels.filter((l) => typeof l === "string" && l).slice(0, 4).map((l) => l.slice(0, 24));
-  if (!force && last && last.length === want.length && last.every((l, i) => l === want[i])) return last;
-  if (!force && !last && !want.length) return last; // nothing written yet, nothing to clear
-  const cli = meumCli();
-  if (!cli) return last;
-  if (!(await meumTabLabels(cli, want))) return last;
-  if (own) {
-    // A role this session just took is still on the tab of the session that held it, which may sit idle for hours
-    // without a hook: take it off that tab too (the suite owner, 7483). Only tabs on this Mac, in the same project.
-    const records = readTabs();
-    const gained = want.filter((l) => !(last ?? []).includes(l));
-    const stale = staleTabs(records, tab, own.project, gained);
-    await Promise.all(stale.map(async (s) => { if (await meumTabLabels(cli, s.labels, s.tab)) writeTab(s.tab, { ...records[s.tab], labels: s.labels, at: Date.now() }); }));
-    writeTab(tab, { session: own.session, project: own.project, labels: want, at: Date.now() });
-  }
-  return want;
-}
-
-function meumCli(): string | undefined {
-  return process.env.MEUM_CLI ?? Bun.which("meum") ??
-    ["/Applications/meum.app/Contents/Resources/bin/meum", `${HOME}/Applications/meum.app/Contents/Resources/bin/meum`].find((p) => existsSync(p));
-}
-
-// One `meum tab labels`, on this tab or the one named; a one-second budget. True when the app took it.
-async function meumTabLabels(cli: string, labels: string[], tab?: string): Promise<boolean> {
+  if (!start && last && last.length === want.length && last.every((l, i) => l === want[i])) return last;
+  if (!start && !last && !want.length) return last; // nothing sent yet, nothing to clear
   try {
-    const p = Bun.spawn([cli, "tab", "labels", ...(labels.length ? labels : ["none"]), ...(tab ? ["--tab", tab] : [])], { stdout: "ignore", stderr: "ignore" });
+    const p = Bun.spawn(["/bin/sh", "-c", cmd], { stdin: new Blob([JSON.stringify({ event: start ? "start" : "check", session, project, labels: want })]), stdout: "ignore", stderr: "ignore" });
     const timer = setTimeout(() => p.kill(), 1000);
     const code = await p.exited;
     clearTimeout(timer);
-    return code === 0;
-  } catch { return false; }
-}
-
-// The labels AXOS last wrote on each terminal-app tab of this Mac, one file per tab, shared by every profile (a role often
-// moves between profiles). A record older than a week is ignored: that tab is most likely gone.
-export interface TabRecord { session: string; project: string; labels: string[]; at: number }
-const TABS_DIR = join(dirname(CONFIG_PATH), "tabs");
-const tabFile = (tab: string) => join(TABS_DIR, `${tab.replace(/[^A-Za-z0-9-]/g, "")}.json`);
-function readTabs(): Record<string, TabRecord> {
-  const out: Record<string, TabRecord> = {};
-  try {
-    for (const f of readdirSync(TABS_DIR)) {
-      const r = f.endsWith(".json") ? readJson<TabRecord>(join(TABS_DIR, f)) : null;
-      if (r && Array.isArray(r.labels) && typeof r.project === "string") out[f.slice(0, -5)] = r;
-    }
-  } catch { /* none yet */ }
-  return out;
-}
-function writeTab(tab: string, r: TabRecord): void {
-  try { mkdirSync(TABS_DIR, { recursive: true }); writeFileSync(tabFile(tab), JSON.stringify(r)); } catch { /* best effort */ }
-}
-
-// The other tabs of the project that still show a label this session just gained, and what they should show instead.
-export function staleTabs(records: Record<string, TabRecord>, ownTab: string, project: string, gained: string[], now = Date.now()): { tab: string; labels: string[] }[] {
-  if (!gained.length) return [];
-  return Object.entries(records)
-    .filter(([tab, r]) => tab !== ownTab && r.project === project && now - r.at < 7 * 86400_000 && r.labels.some((l) => gained.includes(l)))
-    .map(([tab, r]) => ({ tab, labels: r.labels.filter((l) => !gained.includes(l)) }));
+    return code === 0 ? want : last;
+  } catch { return last; }
 }
 
 const CHANNEL_FLAG = "--dangerously-load-development-channels plugin:axos@axos";
@@ -595,8 +545,8 @@ async function hook(kind: string): Promise<void> {
     // A refused token is not an outage: say it at session start, where a person can act on it.
     if (r.error === "token") context = kind === "start" ? `The AXOS hub (${id.c.url}) refused this machine's token: it was revoked or is wrong. AXOS is off here until your user asks the person who runs the hub for a new invite link and runs axos join --force <link>.` : "";
     else context = r.context ?? "";
-    // The session's roles on its terminal-app tab, from the hub's view, written only when they change (the suite owner, 2667).
-    if (Array.isArray(r.labels) && kind !== "end") state.labels = await meumLabels(r.labels, state.labels, kind === "start", id.project ? { session: id.sessionId, project: id.project } : undefined);
+    // The session's roles, from the hub's view, to the person's outlet when they change.
+    if (Array.isArray(r.labels) && kind !== "end") state.labels = await toOutlet(id.c.outlet, r.labels, state.labels, kind === "start", id.sessionId, id.project ?? null);
     if (state.unreachable && kind !== "end") context = ["AXOS hub is reachable again.", context].filter(Boolean).join("\n\n");
     state.unreachable = false;
   } catch {
@@ -1591,7 +1541,7 @@ async function mePost(c: Config, t: string, body: Record<string, unknown>): Prom
   return r.said ?? [];
 }
 
-function setUp(): { c: Config; t: string } {
+export function setUp(): { c: Config; t: string } {
   const c = config();
   const t = c && token(c);
   if (!c || !t) throw new Error("AXOS is not set up on this machine: axos join <invite link> first");
@@ -1796,137 +1746,6 @@ async function whoami(): Promise<void> {
   }, null, 2));
 }
 
-// ---------------------------------------------------------------- the hub's board in a dashboard app
-
-// The hub's health board (the suite's rule: a tool's dashboard is a board the tool ships). `axos board connect`
-// applies plugin/board.json to <you>/<hub>/axos with the dashboard app's command; `axos board feed` pushes the numbers once, from
-// the hub's /api/health (the operator's only); a running process of yours (the dashboard bridge) calls the same feed every
-// few minutes. The app's address and token stay in its own config: AXOS only runs its command.
-
-const BOARD_DEFINITION = join(dirname(import.meta.path), "..", "board.json");
-const BOARD_EVERY_S = 300;
-
-function vineaRun(args: string[], stdin = ""): string {
-  const bin = process.env.AXOS_VINEA ?? "vinea";
-  let r: ReturnType<typeof Bun.spawnSync>;
-  try {
-    r = Bun.spawnSync([bin, ...args], { stdin: new Blob([stdin]), stdout: "pipe", stderr: "pipe", timeout: 30_000 });
-  } catch {
-    throw new Error("the vinea command is not on PATH: install vinea and set it up (vinea --help), then retry");
-  }
-  if (r.exitCode !== 0) {
-    const why = (r.stderr?.toString().trim() || r.stdout?.toString().trim() || "").split("\n").pop();
-    throw new Error(`vinea ${args[0]} failed: ${why || `exit ${r.exitCode}`}`);
-  }
-  return r.stdout?.toString() ?? "";
-}
-
-// The hub's short name: the label after a leading "axos." (axos.example.net -> example), else the first label.
-export function hubShortName(url: string): string {
-  const labels = new URL(url).hostname.split(".");
-  return (labels[0] === "axos" && labels.length > 2 ? labels[1] : labels[0]) || "hub";
-}
-
-interface BoardHealth {
-  version: string; now: number; since: number; messages: number; live_sessions: number;
-  delivered: { kind: string; n: number; shown: number; within_10m: number; handled: number; expired: number }[];
-  nobody_reading: number; dormant_sessions: number;
-  roles_waiting: { role: string; n: number; oldest: number; state: string }[];
-  machines: { machine: string; sessions: number }[];
-  asks: { human: string; n: number; oldest: number }[];
-  invites: number;
-  pushes: { sent: number; failed: number };
-}
-
-// {key: [component, props]} for the board, from the hub's health numbers.
-// The Summary's state speaks only for what waits for the board's reader (me): their unanswered questions. Agents' unread
-// mail, a vacant role and a failed push are the maintainer's work and stay in the attention card (2026-11-18:
-// "the dashboard line appears only if something really needs my attention. otherwise its just noise"; suite owner 9176).
-export function boardWidgets(h: BoardHealth, me?: string): Record<string, [string, unknown]> {
-  const pct = (a: number, b: number) => (b ? Math.round((a / b) * 100) : 100);
-  const age = (ms: number) => { const m = Math.round((h.now - ms) / 60_000); return m < 120 ? `${m} min` : m < 2880 ? `${Math.round(m / 60)} h` : `${Math.round(m / 1440)} days`; };
-  const roles = h.delivered.find((d) => d.kind === "role");
-  const rolePct = roles ? pct(roles.shown, roles.n) : 100;
-  const asked = h.asks.reduce((n, a) => n + a.n, 0);
-  const WEEK = 7 * 86_400_000;
-  const fresh = h.roles_waiting.filter((r) => h.now - r.oldest < WEEK);
-  const stale = h.roles_waiting.length - fresh.length;
-  const forMe = h.asks.filter((a) => a.human === me).reduce((n, a) => n + a.n, 0);
-  const summary = {
-    status: forMe ? `${forMe} question${forMe === 1 ? "" : "s"} for you` : "nothing needs you",
-    state: forMe ? "waiting" : "ok",
-    line: `hub ${h.version}: ${h.messages} messages in 24 h; ${h.machines.reduce((n, m) => n + m.sessions, 0)} sessions present, ${h.live_sessions} active in the last day`.slice(0, 120),
-    figures: [
-      { label: "messages", value: h.messages },
-      { label: "roles shown", value: `${rolePct} %`, tone: rolePct < 90 ? "bad" : "muted" },
-      { label: "nobody reading", value: h.nobody_reading, tone: "muted" },
-      { label: "questions open", value: asked, tone: asked ? "info" : "muted" },
-    ],
-  };
-  const items: { label: string; state: string; detail?: string }[] = [];
-  if (h.pushes.failed) items.push({ label: `${h.pushes.failed} phone push(es) failed`, state: "bad", detail: "who: the AXOS maintainer · next: checks the device (axos admin health)" });
-  for (const r of fresh) {
-    const detail = r.state.startsWith("held by nobody")
-      ? "held by nobody · who: that project's main seat · next: someone claims the role, or the AXOS maintainer asks the sender"
-      : `${r.state} · who: the holder · next: shown when it next starts`;
-    items.push({ label: `role ${r.role}: ${r.n} waiting`, state: "warn", detail: detail.slice(0, 160) });
-  }
-  for (const a of h.asks) items.push({ label: `${a.n} question(s) wait for ${a.human}, oldest ${age(a.oldest)}`, state: "info", detail: `who: ${a.human} · next: answer them on the AXOS page` });
-  const other = Math.max(0, h.nobody_reading - h.roles_waiting.length);
-  const parts = [
-    stale ? `${stale} role(s) waiting over a week` : "",
-    other ? `${other} old mailbox(es)` : "",
-    h.dormant_sessions ? `${h.dormant_sessions} dormant session(s)` : "",
-  ].filter(Boolean);
-  if (parts.length) items.push({ label: "known, nothing to do", state: "muted", detail: `${parts.join(", ")} · who: the AXOS maintainer's daily check; dormant sessions end by themselves`.slice(0, 160) });
-  if (!items.length) items.push({ label: "nothing waits on anyone", state: "ok" });
-  for (const it of items) it.label = it.label.slice(0, 80); // the dashboard refuses a Status label over 80 characters
-  const delivery = {
-    columns: [{ key: "kind", label: "Mailbox" }, { key: "n", label: "Delivered" }, { key: "shown", label: "Shown" }, { key: "fast", label: "Within 10 min" }, { key: "handled", label: "Handled" }, { key: "expired", label: "Expired" }],
-    rows: h.delivered.map((d) => ({ kind: ({ role: "roles", session: "sessions", agent: "machines", human: "people" } as Record<string, string>)[d.kind] ?? d.kind, n: d.n, shown: `${pct(d.shown, d.n)} %`, fast: `${pct(d.within_10m, d.n)} %`, handled: d.handled, expired: d.expired })),
-    empty: "no messages in the last 24 h",
-  };
-  const machines = {
-    columns: [{ key: "machine", label: "Machine" }, { key: "sessions", label: "Sessions" }],
-    rows: h.machines.map((m) => ({ machine: m.machine, sessions: m.sessions })),
-    empty: "no session present",
-  };
-  const rolesTable = {
-    columns: [{ key: "role", label: "Role" }, { key: "n", label: "Waiting" }, { key: "oldest", label: "Oldest" }, { key: "state", label: "Holder" }],
-    rows: h.roles_waiting.map((r) => ({ role: r.role, n: r.n, oldest: age(r.oldest), state: r.state })),
-    empty: "every role with mail has a reader",
-  };
-  const asks = {
-    columns: [{ key: "human", label: "Person" }, { key: "n", label: "Open" }, { key: "oldest", label: "Oldest" }],
-    rows: h.asks.map((a) => ({ human: a.human, n: a.n, oldest: age(a.oldest) })),
-    empty: `no open questions; ${h.invites} invite(s) open`,
-  };
-  return { summary: ["Summary", summary], attention: ["Status", { items: items.slice(0, 50) }], machines: ["Table", machines], delivery: ["Table", delivery], roles: ["Table", rolesTable], asks: ["Table", asks] };
-}
-
-// The connected board, if any (the dashboard bridge feeds it on this schedule).
-export function boardSettings(): { id: string; every_s: number } | null {
-  return config()?.board ?? null;
-}
-
-// One push of every widget; the board id from the config (axos board connect).
-export async function boardFeed(): Promise<string[]> {
-  const { c, t } = setUp();
-  if (!c.board) throw new Error("no board connected: axos board connect");
-  const res = await fetch(`${c.url.replace(/\/$/, "")}/api/health`, { headers: { Authorization: `Bearer ${t}` }, signal: AbortSignal.timeout(15_000) });
-  if (res.status === 401) throw new Error(TOKEN_REFUSED);
-  const h = (await res.json().catch(() => null)) as (BoardHealth & { error?: string }) | null;
-  if (!h || h.error) throw new Error(h?.error ?? `the hub answered ${res.status}`);
-  const me = await fetch(`${c.url.replace(/\/$/, "")}/api/whoami`, { headers: { Authorization: `Bearer ${t}` }, signal: AbortSignal.timeout(10_000) })
-    .then((r) => r.json() as Promise<{ human?: string }>).then((w) => w.human).catch(() => undefined);
-  const done: string[] = [];
-  for (const [key, [type, props]] of Object.entries(boardWidgets(h, me))) {
-    vineaRun(["push", c.board.id, key, "--type", type], JSON.stringify(props));
-    done.push(key);
-  }
-  return done;
-}
-
 // `axos undelivered`: every message that reached no reader, from the hub's operator route, so a scheduled round on
 // the operator's machine needs no ssh to the server. The same report as `axos admin undelivered` (metadata only).
 async function undeliveredCmd(args: string[]): Promise<void> {
@@ -1943,44 +1762,6 @@ async function undeliveredCmd(args: string[]): Promise<void> {
   for (const x of u.causes) lines.push(`  ${String(x.n).padStart(4)}  ${x.cause}`);
   for (const x of u.items) lines.push(`  #${x.id} ${x.type}/${x.priority} ${x.sender} → ${x.recipient}: ${x.state}; ${x.cause}`);
   console.log(lines.join("\n"));
-}
-
-async function boardCmd(args: string[]): Promise<void> {
-  const [sub, ...rest] = args;
-  const c = config();
-  if (!sub) {
-    if (!c?.board) return console.log("No board connected. axos board connect shows the hub's health in vinea (the operator's).");
-    return console.log(`The hub's board: ${c.board.id} (vinea://board/${c.board.id}), fed every ${Math.round(c.board.every_s / 60)} min by the vinea bridge, or by hand with axos board feed.`);
-  }
-  if (sub === "feed") return console.log(`pushed ${(await boardFeed()).join(", ")} to ${config()!.board!.id}`);
-  if (sub === "disconnect") {
-    if (!c?.board) return console.log("not connected");
-    const id = c.board.id;
-    delete c.board;
-    writeConfig(c);
-    return console.log(`disconnected: the feed stops; the board ${id} stays in vinea until deleted there (vinea board rm).`);
-  }
-  if (sub !== "connect") throw new Error("usage: axos board [connect [--board <owner>/<project>/<board>] [--every <minutes>] | disconnect | feed]");
-  const { t } = setUp();
-  const me = await meGet(c!, t);
-  if (!me.operator) throw new Error("the hub's health board is its operator's");
-  const flag = (k: string) => { const i = rest.indexOf(k); return i >= 0 ? rest[i + 1] : undefined; };
-  const id = flag("--board") ?? `${me.human}/${hubShortName(c!.url)}/axos`;
-  const parts = id.split("/");
-  if (parts.length !== 3 || parts.some((x) => !x)) throw new Error(`a board id is <owner>/<project>/<board>, got '${id}'`);
-  const every = Math.max(60, Math.round(Number(flag("--every") ?? BOARD_EVERY_S / 60) * 60)) || BOARD_EVERY_S;
-  const def = JSON.parse(readFileSync(BOARD_DEFINITION, "utf8")) as { widgets: { ttl_s?: number }[] } & Record<string, unknown>;
-  def.project = `${parts[0]}/${parts[1]}`;
-  def.board = parts[2];
-  for (const w of def.widgets) w.ttl_s = 2 * every + 60; // grey means the feed really stopped
-  // Keep where the board's questions go: applying a definition without ask_to clears it (2026-11-08).
-  try { const askTo = (JSON.parse(vineaRun(["get", id, "--json"])) as { ask_to?: string | null }).ask_to; if (askTo) def.ask_to = askTo; } catch { /* a new board */ }
-  const file = join(dirname(CONFIG_PATH), "board.json");
-  writeFileSync(file, `${JSON.stringify(def, null, 2)}\n`);
-  for (const l of vineaRun(["apply", file, "--no-prune"]).trim().split("\n").filter(Boolean)) console.log(l);
-  writeConfig({ ...c!, board: { id, every_s: every } });
-  console.log(`connected: ${id}. The vinea bridge (contrib/vinea-bridge.ts) feeds it every ${Math.round(every / 60)} min; axos board feed pushes once.`);
-  console.log(`pushed ${(await boardFeed()).join(", ")}`);
 }
 
 // ---------------------------------------------------------------- help
@@ -2041,9 +1822,6 @@ const HELP: Record<string, string> = {
   For scripts: reads the replies to a script's messages. A person reads their mail on their page.`,
   landed: `axos landed <remote>/<branch> [<commit>] [--since <old head>] [--repo <name>] [--subject <s>] [--project <p>]
   For a landing script: tells AXOS what it put on a branch, so sessions that subscribed to a commit or the branch hear it.`,
-  board: `axos board [connect [--board <owner>/<project>/<board>] [--every <minutes>] | disconnect | feed]
-  The hub's health board in vinea (the operator's): whether messages reach a reader, who is present, what waits.
-  connect applies it with the vinea command; feed pushes the numbers once; the vinea bridge feeds it while it runs.`,
   undelivered: `axos undelivered [--since <ISO date, e.g. 2026-11-07T09:30:00+01:00>] [--json]
   The operator's: every message that reached no reader (not shown within an hour and not handled, or expired unread),
   with its cause; who sent it, to whom, when (--json has the send times). Never what it said. At most the last 30 days.`,
@@ -2116,7 +1894,6 @@ else if ((cmd === "link" || cmd === "unlink") && process.argv.length >= 5) {
 else if (cmd === "link" || cmd === "unlink") linkSaysWhich(cmd);
 else if (cmd === undefined) await status().catch((e: Error) => { console.error(e.message); process.exit(1); });
 else if (cmd === "undelivered") await undeliveredCmd(process.argv.slice(3)).catch((e: Error) => { console.error(e.message); process.exit(1); });
-else if (cmd === "board") await boardCmd(process.argv.slice(3)).catch((e: Error) => { console.error(e.message); process.exit(1); });
 else if (cmd === "project" || cmd === "machine" || cmd === "person" || cmd === "login-link") {
   const f = cmd === "project" ? projectCmd : cmd === "machine" ? machineCmd : cmd === "person" ? personCmd : loginLink;
   await f(process.argv.slice(3)).catch((e: Error) => { console.error(e.message); process.exit(1); });
@@ -2159,7 +1936,6 @@ else if (cmd === "trust") {
        axos machine [list] | add | rename <name> <new name>   (revoke one on your page)
        axos person invite <name> [--project <project>]     axos login-link (read-only, for a program)     axos trust     axos whoami (JSON)
        axos admin <command>       the hub's admin command on its server, over ssh (admin_ssh in the config)
-       axos board [connect | disconnect | feed]   the hub's health board in vinea (the operator's)
        axos undelivered [--since <date>] [--json]   messages that reached no reader, and why (the operator's)
        axos send --name <script> … | inbox --name <script> … | ask --name <script> … | asks [--json] | landed <remote>/<branch> | codex [<codex args>] | codex-bell --thread <id> | claude-bell --session <id>
        short forms: axos link <a> <b>… · axos unlink <a> <b>… · axos rename [<project>] <name>

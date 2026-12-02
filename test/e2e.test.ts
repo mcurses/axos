@@ -929,7 +929,7 @@ test("scripts: axos send and axos inbox as a named script; speaking for a role a
     expect(got).toContain("the body\nfrom stdin");
     const id = Number(/id="(\d+)"[^>]*sender-name="nightly-check"/.exec(got)![1]);
     // The reply's sender is told that a script's mailbox is read by nobody until `axos inbox --name` runs (vlow's reply
-    // to a meum session's CLI message, 2026-11-02, was "delivered" and never read).
+    // to a terminal app's session, 2026-11-02, was "delivered" and never read).
     const reply = await call(peer, "send", { re: id, summary: "rerun it with --verbose" });
     expect(reply.text).toContain("is a script's mailbox (a command line sent with axos send --name nightly-check): nobody reads it until `axos inbox --name nightly-check` runs on that machine");
     const box = JSON.parse((await cli(tokens.dev3!, "inbox", "--name", "nightly-check", "--json")).out) as { messages: { summary: string; acked: boolean }[] };
@@ -1432,7 +1432,7 @@ test("axos use connects every checkout of a remote on this machine, writes nothi
     expect((await axos(bare, "use", "shop")).out).toContain(`${bare} and everything below it -> alice/shop`);
     expect(JSON.parse((await axos(bare, "whoami")).out).via).toBe(`folder rule ${bare}`);
     // A folder that belongs to a project does not move without a yes: no terminal here (an agent's Bash), so it refuses
-    // and names --move (Max, 2026-11-02: `axos link tamago` in meum moved the folder; he meant to link two projects).
+    // and names --move (2026-11-02: `axos link <project>` moved a folder when two projects were meant to be linked).
     const PLAIN2 = hub.addProject("alice/plain-two");
     const refused = await axos(bare, "use", "alice/plain-two");
     expect(refused.code).toBe(1);
@@ -1974,20 +1974,21 @@ test("the machine's command: bare axos in words, project and machine commands, a
   }
 });
 
-test("meum tab labels: the hook writes the session's roles (main first, as 'main') when they change, from the hub's view; the main session is told its seat", async () => {
+test("the outlet: the hook hands the session's roles (main first, as 'main') to the person's command when they change, from the hub's view; the main session is told its seat", async () => {
   const dir = mkdtempSync(join(tmpdir(), "axos-labels-"));
   try {
     writeFileSync(join(dir, "token"), `${tokens.dev3}\n`);
     const work = join(dir, "work");
     mkdirSync(work);
-    writeFileSync(join(dir, "config.json"), JSON.stringify({ url: base, token_file: join(dir, "token"), folders: [{ path: work, project: "alice/shop" }] }));
-    writeFileSync(join(dir, "meum"), `#!/bin/sh\nprintf '%s ' "$@" >> "${join(dir, "calls")}"\necho >> "${join(dir, "calls")}"\n`, { mode: 0o755 });
-    const calls = () => existsSync(join(dir, "calls")) ? readFileSync(join(dir, "calls"), "utf8").split("\n").filter(Boolean) : [];
+    writeFileSync(join(dir, "outlet"), `#!/bin/sh\ncat >> "${join(dir, "calls")}"\necho >> "${join(dir, "calls")}"\n`, { mode: 0o755 });
+    writeFileSync(join(dir, "config.json"), JSON.stringify({ url: base, token_file: join(dir, "token"), folders: [{ path: work, project: "alice/shop" }], outlet: join(dir, "outlet") }));
+    const calls = () => existsSync(join(dir, "calls")) ? readFileSync(join(dir, "calls"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as { event: string; session: string; project: string; labels: string[] }) : [];
+    const labels = () => calls().map((c) => `${c.event} ${c.labels.join(" ")}`);
     const sid = "1abe1abe-1111-2222-3333-444444444444";
     const hook = async (kind: string) => {
       const p = Bun.spawn(["bun", join(import.meta.dir, "..", "plugin", "bin", "axos.ts"), "hook", kind], {
         cwd: work, stdin: new Blob([JSON.stringify({ session_id: sid, cwd: work })]), stdout: "pipe", stderr: "pipe",
-        env: { ...process.env, AXOS_CONFIG: join(dir, "config.json"), MEUM_TAB: "tab-1", MEUM_CLI: join(dir, "meum"), CLAUDE_CONFIG_DIR: dir, CLAUDE_PLUGIN_DATA: dir },
+        env: { ...process.env, AXOS_CONFIG: join(dir, "config.json"), CLAUDE_CONFIG_DIR: dir, CLAUDE_PLUGIN_DATA: dir },
       });
       const out = await new Response(p.stdout).text();
       await p.exited;
@@ -2000,29 +2001,29 @@ test("meum tab labels: the hook writes the session's roles (main first, as 'main
     expect(hub.rolesHeldBy(`session:${key}`, SHOP)).toContain("main.alice");
     expect(start).toContain("You hold this project's main seat");
     expect(start).not.toContain("icon or colour"); // the workspace tool asks for those itself
-    expect(start).not.toContain("meum"); // meum's own hook says what meum asks of a main session
-    expect(calls()).toEqual(["tab labels main "]);
+    expect(labels()).toEqual(["start main"]);
+    expect(calls()[0]).toMatchObject({ session: sid, project: "alice/shop" });
     await hook("prompt");
     expect(calls()).toHaveLength(1); // unchanged: not written again
     hub.defineRole(SHOP, "labeller");
     hub.claimRole(ids.dev3!, SHOP, "labeller", undefined, key);
     await hook("prompt");
-    expect(calls().at(-1)).toBe("tab labels main labeller ");
+    expect(labels().at(-1)).toBe("check main labeller");
     // A release shows at the next hook. (A released main seat is vacant, so this session takes it back at once.)
     hub.releaseRole(ids.dev3!, SHOP, "labeller", key);
     await hook("prompt");
-    expect(calls().at(-1)).toBe("tab labels main ");
-    // A new start (a resume, a compaction) writes again although the cache says unchanged: meum may have lost them.
+    expect(labels().at(-1)).toBe("check main");
+    // A new start (a resume, a compaction) sends again although the cache says unchanged: the receiver may have lost them.
     const n = calls().length;
     await hook("start");
     expect(calls()).toHaveLength(n + 1);
-    expect(calls().at(-1)).toBe("tab labels main ");
+    expect(labels().at(-1)).toBe("start main");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 }, 20_000);
 
-test("the hub's health board: the operator's route, axos board connect and feed through the vinea command only", async () => {
+test("the hub's health numbers: the operator's route only, and metadata only", async () => {
   // Someone who is not the operator learns nothing from the route.
   hub.addHuman("olga");
   const olga = hub.addAgent("olga", "laptop", []);
@@ -2059,42 +2060,7 @@ test("the hub's health board: the operator's route, axos board connect and feed 
   const old = await (await fetch(`${base}/api/undelivered?since=1`, { headers: { Authorization: `Bearer ${tokens.dev1}` } })).json() as { since: number };
   expect(old.since).toBeGreaterThan(Date.now() - 31 * 86_400_000);
 
-  // connect and feed run `vinea` (a stand-in records its arguments and input) and never read vinea's config.
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), "axos-board-")));
-  try {
-    mkdirSync(join(dir, "m"));
-    writeFileSync(join(dir, "m", "token"), `${tokens.dev1}\n`);
-    writeFileSync(join(dir, "m", "config.json"), JSON.stringify({ url: base, token_file: join(dir, "m", "token") }));
-    const fake = join(dir, "vinea");
-    writeFileSync(fake, `#!/bin/sh\necho "$@" >> ${dir}/calls\nif [ "$1" = apply ]; then cp "$2" ${dir}/applied.json; echo "applied 1 board"; else cat >> ${dir}/pushed; echo >> ${dir}/pushed; fi\n`, { mode: 0o755 });
-    const env: Record<string, string | undefined> = { ...process.env, AXOS_CONFIG: join(dir, "m", "config.json"), AXOS_VINEA: fake };
-    delete env.CLAUDE_CODE_SESSION_ID;
-    const run = async (args: string[]) => {
-      const p = Bun.spawn(["bun", join(import.meta.dir, "..", "plugin", "bin", "axos.ts"), ...args], { cwd: dir, env, stdout: "pipe", stderr: "pipe" });
-      return { out: await new Response(p.stdout).text(), err: await new Response(p.stderr).text(), code: await p.exited };
-    };
-    const con = await run(["board", "connect", "--board", "alice/hub/axos", "--every", "5"]);
-    expect([con.code, con.err]).toEqual([0, ""]);
-    expect(con.out).toContain("connected: alice/hub/axos");
-    const applied = JSON.parse(readFileSync(join(dir, "applied.json"), "utf8")) as { project: string; board: string; widgets: { key: string; ttl_s: number }[] };
-    expect([applied.project, applied.board]).toEqual(["alice/hub", "axos"]);
-    expect(applied.widgets.every((w) => w.ttl_s === 660)).toBe(true);
-    const calls = readFileSync(join(dir, "calls"), "utf8");
-    expect(calls).toContain("--no-prune");
-    for (const k of ["summary", "attention", "machines", "delivery", "roles", "asks"]) expect(calls).toContain(`push alice/hub/axos ${k} --type`);
-    expect((await run(["board"])).out).toContain("alice/hub/axos");
-    expect((await run(["board", "disconnect"])).out).toContain("stays in vinea");
-    expect((await run(["board", "feed"])).err).toContain("no board connected");
-    // Not the operator: connect refuses before anything reaches vinea.
-    hub.setOperator("alice", false);
-    rmSync(join(dir, "calls"));
-    expect((await run(["board", "connect"])).err).toContain("the hub's health board is its operator's");
-    expect(existsSync(join(dir, "calls"))).toBe(false);
-  } finally {
-    hub.setOperator("alice", true);
-    rmSync(dir, { recursive: true, force: true });
-  }
-}, 30_000);
+});
 
 test("a session started while the hub is away still gets its tools: the handshake retries, then answers from the last copy", async () => {
   const dir = mkdtempSync(join(tmpdir(), "axos-dark-"));
