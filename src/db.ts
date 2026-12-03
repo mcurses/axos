@@ -510,8 +510,9 @@ export const NO_READER_MS = 60_000;
 // role), goes back to unread, but only when the session held the role for less than a minute: a run that took the seat
 // and ended at once read nothing, and only what was shown after it took the seat (security review of 0.28.0, F5). Each change is recorded as an event, with the
 // delivery and the old shown time, so it can be undone and health can account for it (F6).
-export function unshowAbsorbed(db: Database, key: string, role: string, end: number, since: number | null): number {
-  if (since === null || end - since >= NO_READER_MS) return 0;
+// any: from `since` on whatever the span (a holder given back while it could not read: everything shown since then).
+export function unshowAbsorbed(db: Database, key: string, role: string, end: number, since: number | null, any = false): number {
+  if (since === null || (!any && end - since >= NO_READER_MS)) return 0;
   const agent = `agent:${key.split("#")[0]}`;
   const rows = db.query(`SELECT message_id, shown_at FROM deliveries WHERE recipient = ? AND acked_at IS NULL AND shown_at BETWEEN ? AND ?
     AND NOT EXISTS (SELECT 1 FROM messages r WHERE r.re = deliveries.message_id AND r.sender IN (?, ?, ?))`)

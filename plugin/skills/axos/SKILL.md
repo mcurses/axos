@@ -134,7 +134,9 @@ If the question gets settled elsewhere before they answer (they told you in chat
 role held by another session of your human that is away is simply taken over. One that is online on this machine
 needs `force` with your reason (the holder sees it). One online on another machine is not yours to take: the claim
 asks your human on their phone, and the role moves on their yes; your human's words in `force` do not authorise it.
-`release_role` gives it back; its mailbox, leases and open questions stay with the role.
+`release_role` gives it back; its mailbox, leases and open questions stay with the role. It also gives back a role
+another session of your person holds and cannot act on (away or ended; on this machine with `force`, the reason), for
+example when your repo's own role system freed it.
 Your person may keep a list of who handles what across their projects (the start text says so; `projects` shows it,
 with each role's full address). At start you get its conditions alone, quoted as your person's words: when one holds,
 read that line and send it there (when in doubt, send), then tell your person in one line what you passed on and to whom. Mail that reaches you but is not your job: ack it `declined` and do not reply. You may

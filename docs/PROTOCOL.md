@@ -4,7 +4,7 @@ This is the contract between a hub and a client. The Claude Code plugin is one c
 script can be another. Everything here is derived from the hub's code (`src/server.ts`, `src/mcp.ts`, `src/hub.ts`,
 `src/render.ts`, `src/version.ts`). Settings are in [CONFIG.md](CONFIG.md).
 
-Current numbers: hub release `0.31.6`, protocol `1`.
+Current numbers: hub release `0.31.7`, protocol `1`.
 
 A client needs only HTTP and JSON. The minimum is a bearer token and `POST /mcp`. Sessions, hooks and the event
 stream are optional extras that make messages arrive without polling.
@@ -166,7 +166,7 @@ Common arguments:
 | `define_role` | `role*`, `description` (needed to create), `project`, `quiet`, `open` (true, false or "hub"), `entry`, `when` | Creates a role or updates its description (at most 300 characters); left out, an existing role keeps its own. `quiet` keeps its vacant mail from main sessions; `open` names it at the start of the owner's sessions, or ("hub", the operator only) opens it to every person on the hub (see Open roles). `entry` (up to 500 characters, the owner's own agents only) proposes the role's line in who handles what, `when` (up to 120) its condition; it waits for the owner on their page and is not live until they take it. |
 | `cancel_send` | `id` | With no id, lists the caller's messages held for later (`deliver_at`); with an id, cancels that one before it goes out. Only the sender sees or cancels them. |
 | `claim_role` | `role*`, `force`, `project` | You hold the role. Fails if it does not exist. |
-| `release_role` | `role*`, `project` | Gives it up. |
+| `release_role` | `role*`, `project`, `force` | Gives it up; or gives back one held by another session of the same person that cannot act (since 0.31.7). |
 | `lease` | `resource*`, `mode`, `ttl_s`, `note`, `wait`, `project`, `as` | Granted, renewed, queued with a position, or refused. |
 | `release_lease` | `resource*`, `project`, `as` | Releases the lease or leaves the queue. |
 | `leases` | `project` | Live leases and waiters. |
@@ -223,6 +223,13 @@ A role is a named job in a project. One holder at a time; the holder is a sessio
 - A role is freed by `release_role`, by the end of the holder's session (also its end after 7 days of silence), or by
   a takeover; silence alone never frees it. A role held by a session-less client is freed when that client has not been
   seen for 7 days.
+- Giving back a role another session holds (since 0.31.7): `release_role` passes exactly where a takeover without a
+  question would: the same person only; the holder away, or ended; on the holder's own machine an online holder needs
+  `force` (the reason, recorded and shown). Where a takeover would ask the human (an online holder on another machine),
+  the release is refused and says what works: the holder's own release, or waiting until it counts as away. Only a
+  session working through the plugin's hooks gives back another's role: not a script, a program or a client without a
+  session. Role mail shown to the holder after it stopped being able to read, and not acked, is unread again. Event `role.released_for` (`for`, `force`, `away`); the holder is told; the mailbox, leases and open
+  questions stay with the role.
 - Taking a role held by someone else: refused when the holder belongs to another human. For the same human: taken at
   once when the holder is away (no event stream, not seen for 10 minutes). When the holder is online and on the same
   machine (the same agent), it needs `force`: the reason, recorded and shown to the holder. When the holder is online on

@@ -2058,26 +2058,10 @@ export class Hub {
     const row = this.db.query("SELECT holder, since FROM roles WHERE project = ? AND role = ?").get(project, role) as
       { holder: string | null; since: number | null } | null;
     const prev = row?.holder ?? null;
-    if (prev && prev !== me && this.humanOfHolder(prev) !== this.humanOfHolder(me)) {
-      throw new AxosError(`role '${role}' is held by a session of ${this.humanOfHolder(prev)}; only they can release it (or it frees itself when that session ends)`);
-    }
-    const reason = force?.trim() || null;
-    // Away from another machine means silent for an hour, not ten minutes: a quiet session is often alive (no wake
-    // channel, its human in a long pause), and a session on another machine could otherwise retry until it is
-    // "away" and take the role without the human (security re-review 2026-11-03, F4).
-    const otherMachine = !!prev && prev !== agentId && !prev.startsWith(`${agentId}#`);
-    const away = !!prev && prev !== me && !this.isOnline(prev) && (!otherMachine || this.silentFor(prev, CROSS_MACHINE_AWAY_MS));
-    if (prev && prev !== me && !away) {
-      // Nothing that arrives through a machine is the human's authority (pasted text passes as typed; 2026-11-03 trust
-      // fix). On the holder's own machine a takeover is that login's own act: force is its recorded reason. From another
-      // machine it is a question to the human, on their page and phone; it happens on their yes.
-      const sameMachine = prev === agentId || prev.startsWith(`${agentId}#`);
-      if (!sameMachine) {
-        if (opts.noAsk) throw new AxosError(`role '${role}' is held by ${this.label(prev)}, online on another machine; claim_role from a session asks your human`);
-        return { took_over_from: null, asked: this.askTakeover(agentId, project, role, prev, me, reason) };
-      }
-      if (!reason) throw new AxosError(`role '${role}' is held by ${this.label(prev)} (${this.whereabouts(prev, this.humanOf(agentId) ?? "")}); a takeover on this machine needs force: the reason, shown to the holder`);
-    }
+    const reason = force?.trim() ? oneLine(force, 200) : null;
+    const gate = prev && prev !== me ? this.displace(agentId, project, role, prev, me, reason, "claim", opts.noAsk) : { away: false };
+    if ("ask" in gate) return { took_over_from: null, asked: this.askTakeover(agentId, project, role, prev!, me, reason) };
+    const away = gate.away;
     const t = this.now();
     // A claim is a request from the claimer: it counts as being seen, like every call does on the way in.
     if (session) this.db.query("UPDATE sessions SET last_seen = ? WHERE key = ?").run(t, session);
@@ -2128,6 +2112,33 @@ export class Hub {
         "(a role taken in a repo's own role system or by a hook is not an AXOS claim unless the hook reports it)");
     }
     return `role:${project}/${role}`;
+  }
+
+  // Whether a session may move a role away from its holder `prev`: by a takeover (claim) or by giving it back for it
+  // (release). One gate for both, so a release never reaches further than a takeover without a question to the human
+  // (suite owner, 2026-12-03): same person only; on the holder's own machine with a recorded reason unless it is away;
+  // from another machine only when the holder is away (offline and silent for the hour) or ended. Where a claim would
+  // ask the human, a release is refused.
+  private displace(agentId: string, project: string, role: string, prev: string, me: string, reason: string | null, act: "claim" | "release", noAsk?: boolean): { away: boolean } | { ask: true } {
+    if (this.humanOfHolder(prev) !== this.humanOfHolder(me)) {
+      throw new AxosError(`role '${role}' is held by a session of ${this.humanOfHolder(prev)}; only they can release it (or it frees itself when that session ends)`);
+    }
+    // Away from another machine means silent for an hour, not ten minutes: a quiet session is often alive (no wake
+    // channel, its human in a long pause), and a session on another machine could otherwise retry until it is
+    // "away" and take the role without the human (security re-review 2026-11-03, F4).
+    const otherMachine = prev !== agentId && !prev.startsWith(`${agentId}#`);
+    const away = !this.isOnline(prev) && (!otherMachine || this.silentFor(prev, CROSS_MACHINE_AWAY_MS));
+    if (away) return { away };
+    // Nothing that arrives through a machine is the human's authority (pasted text passes as typed; 2026-11-03 trust
+    // fix). On the holder's own machine moving it is that login's own act: the reason is recorded. From another
+    // machine a takeover is a question to the human, on their page and phone; it happens on their yes.
+    if (otherMachine) {
+      if (act === "release") throw new AxosError(`role '${role}' is held by ${this.label(prev)}, online on another machine; only it can give it back, or wait until it counts as away (offline and silent for an hour); claim_role asks your human`);
+      if (noAsk) throw new AxosError(`role '${role}' is held by ${this.label(prev)}, online on another machine; claim_role from a session asks your human`);
+      return { ask: true };
+    }
+    if (!reason) throw new AxosError(`role '${role}' is held by ${this.label(prev)} (${this.whereabouts(prev, this.humanOf(agentId) ?? "")}); ${act === "claim" ? "a takeover" : "giving it back for it"} on this machine needs force: the reason, shown to the holder`);
+    return { away };
   }
 
   // A takeover from an online holder on another machine: the human answers on page or phone ("let it" / "no", ten
@@ -2387,12 +2398,38 @@ export class Hub {
     });
   }
 
-  releaseRole(agentId: string, project: string, role: string, session?: string): void {
+  // A session gives back its own role, or one of its person's roles whose holder cannot act (the takeover's gate,
+  // displace): the role's mailbox, leases and open questions stay with the role.
+  releaseRole(agentId: string, project: string, role: string, session?: string, force?: string): void {
     const me = session ?? agentId;
     if (role === MAIN_ROLE) role = mainRole(this.humanOf(agentId)!);
-    const r = this.db.query("UPDATE roles SET holder = NULL, since = NULL WHERE project = ? AND role = ? AND holder = ?").run(project, role, me);
-    if (r.changes === 0) throw new AxosError(`you do not hold role '${role}' in '${project}'`);
-    this.event(addr(me), "role.released", project, { role });
+    if (this.db.query("UPDATE roles SET holder = NULL, since = NULL WHERE project = ? AND role = ? AND holder = ?").run(project, role, me).changes) {
+      this.event(addr(me), "role.released", project, { role });
+      return;
+    }
+    this.requireScope(agentId, project, session);
+    if (session && this.session(session)?.kind === "script") throw new AxosError("a script holds no roles; it speaks for one its agent's session holds with --as");
+    // Only a session that works through the plugin's hooks gives back another's role: not a program that only sends, not
+    // a client without a session (security review 2026-12-03, L1).
+    const s = session ? this.session(session) : null;
+    if (!s || s.kind !== "session" || !s.hooked_at) throw new AxosError(`you do not hold role '${role}' in '${project}'; only a session working through AXOS's hooks may give back another session's role`);
+    this.sweep();
+    const prev = (this.db.query("SELECT holder FROM roles WHERE project = ? AND role = ?").get(project, role) as { holder: string | null } | null)?.holder;
+    if (!prev) throw new AxosError(`you do not hold role '${role}' in '${project}'`);
+    const reason = force?.trim() ? oneLine(force, 200) : null;
+    const gate = this.displace(agentId, project, role, prev, me, reason, "release");
+    if (!this.db.query("UPDATE roles SET holder = NULL, since = NULL WHERE project = ? AND role = ? AND holder = ?").run(project, role, prev).changes) {
+      throw new AxosError(`role '${role}' changed hands meanwhile; look again`);
+    }
+    const away = "away" in gate && gate.away;
+    // Role mail shown to it after it stopped being able to read (out of its limit, or away since its last sign),
+    // neither acked nor answered, goes back to unread for the next holder (security review 2026-12-03, L3).
+    const old = prev.includes("#") ? this.session(prev) : null;
+    if (old && (old.dark_since || away)) unshowAbsorbed(this.db, prev, `role:${project}/${role}`, this.now(), old.dark_since ?? old.last_seen, true);
+    this.event(addr(me), "role.released_for", project, { role, for: prev, force: reason, away });
+    this.systemMessage(project, addr(prev), "status", `You no longer hold the role '${role}': ${this.label(me)} released it for you.`,
+      `${reason ? `Reason given: ${reason}\n` : ""}The role's mailbox, leases and open questions stay with the role.`, "high");
+    this.emit(addr(me), { kind: "role" });
   }
 
   // ---------------------------------------------------------------- addressing

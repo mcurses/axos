@@ -381,7 +381,7 @@ export function buildMcpServer(hub: Hub, agent: AgentRow, conn: Connection = {},
     inputSchema: strict({
       project: projectArg,
       role: z.string(),
-      force: z.string().optional().describe("Only for taking over from an online holder: the reason, recorded and shown to the holder (on another machine your human decides)"),
+      force: z.string().max(500).optional().describe("Only for taking over from an online holder: the reason, recorded and shown to the holder (on another machine your human decides)"),
     }),
   }, tool(({ project: p, role, force }) => {
     const pr = project(p);
@@ -393,9 +393,10 @@ export function buildMcpServer(hub: Hub, agent: AgentRow, conn: Connection = {},
   }));
 
   server.registerTool("release_role", {
-    description: "Give up a role; its mailbox, leases and open questions stay with the role for the next holder.",
-    inputSchema: strict({ project: projectArg, role: z.string() }),
-  }, tool(({ project: p, role }) => { hub.releaseRole(agent.id, project(p), role, conn.session); return `Released ${role}.`; }));
+    description: "Give up a role; its mailbox, leases and open questions stay with the role for the next holder. You may also give " +
+      "back one held by another session of your person that cannot act: away or ended, or on this machine with force (the reason, shown to it).",
+    inputSchema: strict({ project: projectArg, role: z.string(), force: z.string().max(500).optional().describe("For a role another session of yours holds on this machine and is online: why, shown to it") }),
+  }, tool(({ project: p, role, force }) => { hub.releaseRole(agent.id, project(p), role, conn.session, force); return `Released ${role}.`; }));
 
   server.registerTool("lease", {
     description: "Take (or renew) a lease on a shared thing before using it: file:<path>, version:<package>, server:<name>, slot:<box>. " +
