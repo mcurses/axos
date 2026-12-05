@@ -219,12 +219,13 @@ async function handleHook(hub: Hub, req: Request, agent: AgentRow, conn: Connect
     const left = hub.unreadCount(hub.mailboxes(actor)) - items.length;
     // Whole bodies up to a few KB, so a message is actionable without a second call. A long body from another
     // person's agent is not put into the session's context unasked; the session reads it deliberately, with thread.
-    // Repeats: of several messages from one sender in one thread, only the newest keeps its body.
+    // Repeats: of several messages from one sender in one thread, only the newest keeps its body. The older one's note
+    // says how long it is and how to read it: a later message is often a separate point, not a newer version.
     const newest = new Map<string, number>();
     for (const m of items) newest.set(`${m.sender}|${m.thread ?? m.id}`, m.id);
     const previews = items.map((m) => {
       const last = newest.get(`${m.sender}|${m.thread ?? m.id}`)!;
-      if (last !== m.id && m.body) return { ...m, body: `[body left out: message ${last} from the same sender in this thread follows]` };
+      if (last !== m.id && m.body) return { ...m, body: `[${m.body.length}-character body not shown, to save space: read it with thread ${m.id} before you act on this message; message ${last} from the same sender in this thread follows and may not replace it]` };
       const foreign = !!m.sender_human && m.sender_human !== agent.human && !m.sender.startsWith("human:");
       if (foreign && m.body.length > FOREIGN) {
         return { ...m, body: `[${m.body.length}-character body from ${m.sender_human}'s agent; another person's long text is read on request: thread ${m.id}]` };

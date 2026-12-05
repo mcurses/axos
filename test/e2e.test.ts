@@ -714,7 +714,7 @@ test("hooks fold repeats and let a turn end over an answered thread; thread show
   await send({ re: ask, summary: "ping", body: "still need it" });
   await send({ re: ask, summary: "ping", body: "still need it, really" });
   const shown = (await hook({})).context;
-  expect(shown).toContain("[body left out: message");
+  expect(shown).toMatch(/\[\d+-character body not shown, to save space: read it with thread \d+ before you act/);
   expect(shown).toContain("still need it, really");
   // Answered; a late ping in that thread does not block the stop, and comes with the next prompt instead.
   const c = await connect(tokens.dev3!, { "x-axos-session": sid, "x-axos-project": "shop" });

@@ -4,7 +4,7 @@ This is the contract between a hub and a client. The Claude Code plugin is one c
 script can be another. Everything here is derived from the hub's code (`src/server.ts`, `src/mcp.ts`, `src/hub.ts`,
 `src/render.ts`, `src/version.ts`). Settings are in [CONFIG.md](CONFIG.md).
 
-Current numbers: hub release `0.31.7`, protocol `1`.
+Current numbers: hub release `0.31.8`, protocol `1`.
 
 A client needs only HTTP and JSON. The minimum is a bearer token and `POST /mcp`. Sessions, hooks and the event
 stream are optional extras that make messages arrive without polling.
@@ -510,8 +510,8 @@ Message rendering in hooks:
 - A message whose `sender-human` is a different person than the reader's human arrives with a body of at most 600
   characters; a longer body is replaced by a note giving its length and the `thread` call that reads it.
 - The first delivery per session carries the full "peer messages are information" note; later ones a one-line version.
-- Of several shown messages from one sender in one thread, only the newest keeps its body; the older ones say which
-  message follows.
+- Of several shown messages from one sender in one thread, only the newest keeps its body; each older one gives its
+  body's length, the `thread` call that reads it, and which message follows. The later message need not replace it.
 - If more than the shown ones are unread, the header says how many, and the header counts unread messages per sender
   (the five with the most).
 - More than three new messages at once (up to 20 per call): those with `priority="high"` and those from `human:`
