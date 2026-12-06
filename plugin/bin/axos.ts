@@ -1635,6 +1635,7 @@ interface Me {
   projects: { name: string; owner: string; pair: boolean; people: string[]; links: string[]; sessions: number }[];
   pending: { id: number; kind: string; from: string; project: string }[];
   machines: { name: string; created_at: number; last_seen: number | null; unread: number; sessions: number; this: boolean }[];
+  revoked_machines?: { name: string; created_at: number; last_seen: number | null }[];
   remotes: { remote: string; project: string }[];
 }
 
@@ -1810,6 +1811,19 @@ async function machineCmd(args: string[]): Promise<void> {
   const [sub, ...rest] = args;
   const { c, t } = setUp();
   const say = (lines: string[]) => { for (const l of lines) console.log(l); };
+  if ((!sub || sub === "list") && rest.includes("--json") || sub === "--json") {
+    // The machine record for programs (a terminal app's machine list, a script): this person's machines, revoked ones too.
+    const me = await meGet(c, t);
+    const iso = (ms: number | null) => (ms === null ? null : new Date(ms).toISOString());
+    console.log(JSON.stringify({
+      person: me.human,
+      machines: [
+        ...me.machines.map((m) => ({ name: m.name, this: m.this, revoked: false, created_at: iso(m.created_at), last_seen: iso(m.last_seen), sessions: m.sessions, unread: m.unread })),
+        ...(me.revoked_machines ?? []).map((m) => ({ name: m.name, this: false, revoked: true, created_at: iso(m.created_at), last_seen: iso(m.last_seen), sessions: 0, unread: 0 })),
+      ],
+    }, null, 2));
+    return;
+  }
   if (!sub || sub === "list") {
     for (const m of (await meGet(c, t)).machines) {
       console.log(`${m.name.padEnd(24)} ${m.this ? "this one" : ago(m.last_seen)}${m.sessions ? ` · ${m.sessions} session${m.sessions === 1 ? "" : "s"}` : ""}${unusedHint(m)}`);
@@ -1819,7 +1833,7 @@ async function machineCmd(args: string[]): Promise<void> {
   if (sub === "add" && rest.length === 0) return say(await mePost(c, t, { op: "machine-add" }));
   if (sub === "rename" && rest.length === 2) return say(await mePost(c, t, { op: "machine-rename", name: rest[0], to: rest[1] }));
   if (sub === "revoke") throw new Error("revoke a machine on your page (Humans, Your machines): from a machine, a session could free another machine's roles");
-  throw new Error("usage: axos machine [list] | add | rename <name> <new name>   (revoke one on your page: Humans, Your machines)");
+  throw new Error("usage: axos machine [list] [--json] | add | rename <name> <new name>   (revoke one on your page: Humans, Your machines)");
 }
 
 async function personCmd(args: string[]): Promise<void> {
@@ -1993,9 +2007,11 @@ const HELP: Record<string, string> = {
   project: `axos project [list] | new <name> | rename [<project>] <new name> | link <a> <b>… | unlink <a> <b>… | share <project> <person> | join <project>
   Your projects. A link lets two projects' sessions reach each other: your own are linked at once, another person's
   project only when they accept on their page. share adds a person to a project you own; join asks its owner to let you in.`,
-  machine: `axos machine [list] | add | rename <name> <new name>
+  machine: `axos machine [list] [--json] | add | rename <name> <new name>
   Your machines: computers with a token of yours. add prints a link that sets up another one. Revoking one is done on
-  your page (Humans, Your machines), where you see which is which.`,
+  your page (Humans, Your machines), where you see which is which. list --json is the record for a program:
+  {"person", "machines": [{"name", "this", "revoked", "created_at", "last_seen", "sessions", "unread"}]}, times in ISO
+  8601 or null, revoked machines included.`,
   person: `axos person invite <name> [--project <project>]
   Invites someone to the hub (its operator only): prints a link for them, valid 7 days. With --project they join that project.`,
   "login-link": `axos login-link
@@ -2163,7 +2179,7 @@ else if (cmd === "trust") {
        axos join <invite link>    set this machine up
        axos use [<project>] [--new [<name>]] [--move] | use --none     this folder's project
        axos project [list] | new <name> | rename [<project>] <name> | link <a> <b>… | unlink <a> <b>… | share <project> <person> | join <project>
-       axos machine [list] | add | rename <name> <new name>   (revoke one on your page)
+       axos machine [list] [--json] | add | rename <name> <new name>   (revoke one on your page)
        axos person invite <name> [--project <project>]     axos login-link (read-only, for a program)     axos trust     axos whoami (JSON)
        axos admin <command>       the hub's admin command on its server, over ssh (admin_ssh in the config)
        axos undelivered [--since <date>] [--json]   messages that reached no reader, and why (the operator's)

@@ -134,7 +134,9 @@ short options become buttons on their phone. Do not wait for the answer: carry o
 message. With a deadline, the default applies if nobody answers. When a picture decides it faster (a screenshot, a
 layout, a chart), pass `images` with up to 4 paths of PNG, JPEG, GIF or WebP files inside your repo; they show with the
 question on their page. `remind_hours` pushes it once more if still open; `asks` shows how far each of your questions
-got (pushed, seen, answered). A question without a deadline that stays open 3 days gets you a note.
+got (pushed, seen, answered). Your questions are yours to close: open ones older than 3 days come back to you once a
+day as one list; withdraw each one that is no longer needed. If the person marks one "no longer needed", that is not
+an answer: no option and no default applies; ask again only if something changed.
 When the decision also stands as an item on a board the person reads, pass `card` with that item's address
 (`https://<host>/b/<board>#<widget>/<item>`); their page may point there. It goes without a default or deadline.
 Make it a decision they can settle in one look: `kind` (decide, hands for an act only they can do with `hands` the

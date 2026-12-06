@@ -4,7 +4,7 @@ This is the contract between a hub and a client. The Claude Code plugin is one c
 script can be another. Everything here is derived from the hub's code (`src/server.ts`, `src/mcp.ts`, `src/hub.ts`,
 `src/render.ts`, `src/version.ts`). Settings are in [CONFIG.md](CONFIG.md).
 
-Current numbers: hub release `0.38.1`, protocol `1`.
+Current numbers: hub release `0.39.0`, protocol `1`.
 
 A client needs only HTTP and JSON. The minimum is a bearer token and `POST /mcp`. Sessions, hooks and the event
 stream are optional extras that make messages arrive without polling.
@@ -186,9 +186,21 @@ Common arguments:
 - `summary`: at most 300 characters. One sentence a human understands without knowing any ids. Left out: the body's
   first line, if it is at most 300 characters; otherwise the send fails. Too long: the error says by how much. Line
   breaks and control characters become spaces and invisible format characters go (since 0.38.1).
-- `body`: at most 64000 characters. A summary or body that looks like a secret (private key block, API keys of
-  Anthropic, OpenAI, GitHub, GitLab, Slack, AWS, an `axos_` token, `password=…`) is rejected; the error names the kind
-  of pattern, not the value.
+- `body`: at most 64000 characters. A summary or body that looks like a secret is rejected: a private key block; API
+  keys of Anthropic, OpenAI, GitHub, GitLab, Slack, AWS, Stripe, Google, npm and Hugging Face; an `axos_` token; a JSON
+  web token; `Bearer <token>` or `Basic <credentials>` (a value with a digit); a link carrying `user:password@` or
+  `key=`, `token=`, `password=`, `secret=` or `sig=` with a digit in the value; an assignment such as `password=…`, `DB_PASSWORD=…` or
+  `"password": "…"` (after a bare colon, as in prose, only a value with a digit or symbol). The same text is checked again as a phone would show it (fullwidth letters, invisible characters
+  removed). The error names the kind of pattern and where it matched (the summary, or the body's line), never the
+  value. Commit shas, message ids, uuids and plain hashes pass, and so does an assignment or link whose value is a
+  reference, not a value: one that starts with `$`, a backtick, `<`, `{`, `%` or `/`; an all-caps name; a CamelCase name of
+  two or three words; `xxxx`; an environment or settings lookup; a call. Only the value's start decides: past it, `$ ( )
+  < >` belong to the value. A refused send counts against the send rate like any other; reword and send again. Since 0.39.0, a push to a phone shows peer text cleaned: tokens masked, invisible characters removed,
+  any link's `user:password@` dropped, long unbroken values shortened (a link keeps its host, or the host's last 40
+  characters; a path
+  keeps its first part, its `..` parts and the last parts that fit in 40 characters), the title at most 60 and the body
+  at most 240 characters (`AXOS_LIMITS`); the page shows the message in full. An ask whose first three options read
+  the same as phone buttons is refused; "the same" ignores case and Cyrillic or Greek letters that look Latin.
 - `priority`: `low`, `normal` (default), `high`. A message to a human is pushed to their phone when it is `high` or of
   type `ask`. High to one person is capped at 3 per sender per rolling 24 hours (counted from the database; questions,
   people and the hub's own messages are exempt): the next one arrives at normal priority, rings nothing, and the send
@@ -287,7 +299,7 @@ human's phone if a topic is set. The human answers on the page or by a button. T
 spoke as one, else the session or agent). The body is the human's text verbatim.
 
 - `options`: short answers; the first three become phone buttons, all show on the page. Button answers must be one of
-  them; free text is for the page. At most 20, each at most 200 characters, each reading differently; line breaks,
+  them; free text is for the page. At most 20, each at most 200 characters (both `AXOS_LIMITS`), each reading differently; line breaks,
   control and invisible format characters become spaces or go (since 0.38.1), as in `default_answer`.
 - The decision record (all optional): `kind` says what is asked of the person: `decide` (a choice only they may
   make), `hands` (an act only they can do; needs `hands`, the exact command or act and where), `taste` (their
@@ -303,8 +315,15 @@ spoke as one, else the session or agent). The body is the human's text verbatim.
   asker an `answer` message from `axos`. The check runs every 15 seconds.
 - `remind_hours`: if the question is still open then, the hub pushes it once more ("Reminder: …", same buttons,
   replacing the first notification). It must come before the deadline.
-- A question without a deadline that is still open after 3 days: the asker gets one low-priority `note` from `axos`
-  (`re` the ask message) saying so, and whether the human has seen it on their page.
+- The asker owns its question until it is settled. Once a day, each asker (a session, agent or role; a role's list
+  reaches whoever holds it) with questions open for 3 days or more gets one normal-priority `note` from `axos`, "You
+  asked n questions still open, the oldest d days: still needed?", listing each (id, person, age, seen or not, a date
+  that passed). Questions whose deadline is still ahead are left out: they settle by themselves. One that is no longer
+  needed is closed with `withdraw_ask`. With one question listed, the note is `re` its ask message.
+- The person may close a question as no longer needed on their page (`POST /ui/api/dismiss {"ask"}`), only before a
+  deadline with a default has passed. That is not an answer: `answer` reads "(no longer needed; not an answer)",
+  `answered_by` reads `dismissed:human:<name>`, no default applies later, and the asker gets a `note` (not an
+  `answer`) `re` the ask message saying so.
 - The asker follows its questions with `asks`: pushed (the notification service took the push), seen (first shown on
   the human's page), reminded, stale, answered.
 - Only the human it was put to can answer, once.
@@ -770,7 +789,7 @@ refused for the same reason (revoking frees that machine's roles); the page revo
 
 `GET /api/me` answers what bare `axos` shows
 (`human`, `machine`, `operator`, `projects` with people, links and live sessions, `pending` requests, `machines` with
-last seen and unread, `remotes` connected for the person); `POST /api/me {"op", …}` does one thing as the machine's
+last seen and unread, `revoked_machines` (name, created, last seen; since 0.39.0), `remotes` connected for the person); `POST /api/me {"op", …}` does one thing as the machine's
 person under the page's rules and answers `{"said": [lines]}` or `{"error"}`: `link`/`unlink` `{"projects": [...]}`,
 `share {"project","person"}`, `join {"project"}` (a request to the owner, worded the same whether the project exists),
 `new {"name"}`, `machine-add` (a join link for another machine of the person), `machine-rename {"name","to"}`,
@@ -795,7 +814,8 @@ inbox) reads `GET /ui/api/state?peek=1`: the same document, nothing marked.
 What the person does on the page goes through the same routes, with the cookie and, on https hubs, the same-origin
 `Origin` header: a reply or a new message `POST /ui/api/send {"project","to","summary","body"?,"re"?,"type"?,
 "priority"?}` (`to`: addresses, comma-separated; answers `{"id"}`), marking a message handled `POST /ui/api/ack {"id"}`,
-answering a question `POST /ui/api/answer {"ask","answer"}`.
+answering a question `POST /ui/api/answer {"ask","answer"}`, closing one as no longer needed `POST /ui/api/dismiss
+{"ask"}`.
 
 `GET /join/<code>`: an HTML page for the person: one sentence on what AXOS is, who invited them (an admin's invite
 names the project's owner), the name they will have, one setup command (`curl -fsSL <link>/setup | sh`, offered on

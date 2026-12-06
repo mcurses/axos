@@ -242,6 +242,9 @@ async function page(hub: Hub, req: Request, url: URL): Promise<Response> {
     try {
       if (url.pathname === "/ui/api/answer") {
         return json(hub.answerAsk(human, Number(b.ask), str("answer")));
+      } else if (url.pathname === "/ui/api/dismiss") {
+        hub.dismissAsk(human, Number(b.ask));
+        return json({ ok: true });
       } else if (url.pathname === "/ui/api/login-link") {
         // For another device of the same person: shown once on this one, ten minutes, single use.
         const l = hub.createLoginLink(human, 600, { withCode: true, madeBy: auth!.login });

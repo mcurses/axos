@@ -538,6 +538,7 @@ export function buildMcpServer(hub: Hub, agent: AgentRow, conn: Connection = {},
       const d = decisionOf(a);
       const state = a.answer !== null
         ? a.answered_by?.startsWith("default") ? `the default applied ${when(a.answered_at!)}: ${a.answer}`
+          : a.answered_by?.startsWith("dismissed") ? `marked no longer needed by ${a.human} ${when(a.answered_at!)}; not an answer, and no default applied`
           : a.answered_by?.startsWith("withdrawn") ? `withdrawn ${when(a.answered_at!)}: ${a.answer}` : `answered ${when(a.answered_at!)}: ${a.answer.split("\n")[0]}`
         : a.deadline && a.default_answer === null ? `open, holds if unanswered by ${when(a.deadline)}${a.stale_at ? " (date passed)" : ""}`
         : a.stale_at ? "open, stale (no answer for days)" : a.deadline ? `open, default "${a.default_answer}" at ${when(a.deadline)}` : "open";

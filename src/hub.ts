@@ -1,7 +1,8 @@
 import type { Database } from "bun:sqlite";
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { newId, unshowAbsorbed } from "./db.ts";
-import { findSecret } from "./secrets.ts";
+import { findSecret, locateSecret } from "./secrets.ts";
+import { cut, dropInvisible, forPhone, phoneButton, skeleton } from "./text.ts";
 import { nullNotifier, type Notifier, type PushAction } from "./notify.ts";
 import { ago } from "./render.ts";
 import { VERSION } from "./version.ts";
@@ -196,7 +197,29 @@ export interface HubEvent {
   priority?: string;
 }
 
+// Caps from the three borrowings: defaults an operator can change with AXOS_LIMITS="name=value,…" (docs/CONFIG.md).
+export const DEFAULT_LIMITS = { ask_options: 20, ask_option_chars: 200, phone_title: 60, phone_body: 240 };
+export type Limits = typeof DEFAULT_LIMITS;
+// What each limit may be set to: a web push over about 4 KB fails, and a button is at most 40 characters anyway.
+const LIMIT_RANGES: Record<keyof Limits, [number, number]> = {
+  ask_options: [1, 50], ask_option_chars: [1, 1000], phone_title: [10, 200], phone_body: [20, 1000],
+};
+
+export function parseLimits(spec: string | undefined): Partial<Limits> {
+  const out: Partial<Limits> = {};
+  for (const part of (spec ?? "").split(",").map((x) => x.trim()).filter(Boolean)) {
+    const m = /^([a-z_]+)=(\d+)$/.exec(part);
+    if (!m || !Object.hasOwn(LIMIT_RANGES, m[1]!)) throw new Error(`AXOS_LIMITS: cannot read "${part}"; known: ${Object.keys(DEFAULT_LIMITS).join(", ")}, each name=number`);
+    const n = Number(m[2]);
+    const [lo, hi] = LIMIT_RANGES[m[1] as keyof Limits];
+    if (n < lo || n > hi) throw new Error(`AXOS_LIMITS: ${m[1]} must be from ${lo} to ${hi}`);
+    out[m[1] as keyof Limits] = n;
+  }
+  return out;
+}
+
 export interface HubOptions {
+  limits?: Partial<Limits>;
   now?: () => number;
   notifier?: Notifier; // ntfy, for a human with a topic and no device of their own
   webPush?: (keys: VapidKeys) => WebPush; // the page's own pushes, to the devices a human registered there
@@ -268,6 +291,8 @@ const HIGH_TO_HUMAN_WINDOW_MS = 86_400_000;
 const SCRIPT_KEPT_MS = 30 * 86_400_000;
 const SCRIPT_RE = /^[a-z0-9][a-z0-9._-]{0,31}$/;
 const ASK_STALE_MS = 3 * 86_400_000; // an open question without a deadline
+const ASKER_LIST_MAX = 20; // lines in one asker's daily list; the rest are counted
+const ASKER_REMIND_MS = 86_400_000; // how often an asker hears again of its own open questions
 const MAX_WAIT_S = 240;
 const MAX_LEASE_TTL_S = 86_400;
 const MAX_SUBSCRIPTION_TTL_S = 30 * 86_400;
@@ -343,24 +368,23 @@ function newSecret(prefix: string): string {
   return `${prefix}_${randomBytes(24).toString("base64url")}`;
 }
 
-// Characters a reader cannot see that can still change what text means or how it reads (bidi overrides, zero-width
-// and tag characters, blank fillers, variation selectors); the emoji selector stays only after an emoji, the joiner
-// only between two (security reads 2026-12-06). Used by oneLine and cleanLine, so every summary and option a peer reads passes it.
-function dropInvisible(s: string): string {
-  return s.replace(/(?![\u200d\ufe0f])\p{Cf}|[\u034f\u115f\u1160\u3164\uffa0\u2800\ufe00-\ufe0e\u{e0100}-\u{e01ef}]/gu, "")
-    .replace(/([0-9#*]\ufe0f(?=\u20e3)|\p{Extended_Pictographic}\ufe0f?(?:\u200d(?=\p{Extended_Pictographic}))?)|[\u200d\ufe0f]+/gu, (_m, keep?: string) => keep ?? "");
-}
-// Cut to at most max UTF-16 units without leaving half an emoji.
-function cut(s: string, max: number): string {
-  return s.length <= max ? s : s.slice(0, max).replace(/[\ud800-\udbff]$/, "").replace(/[\u200d\ufe0f]+$/, "");
+// Where a secret-looking value sits, for a refusal that names the place, never the value (2026-12-06: the sender must
+// find it without guessing).
+function secretRefusal(summary: string, body: string): string | null {
+  for (const [field, text] of [["summary", summary], ["body", body]] as const) {
+    const hit = locateSecret(text);
+    if (hit) {
+      const line = text.slice(0, hit.index).split("\n").length;
+      return `message rejected: it looks like it contains a ${hit.name}, in the ${field}${field === "body" ? ` on line ${line}` : ""}. Never send secrets through AXOS; if it is not one, rephrase that spot.`;
+    }
+  }
+  return null;
 }
 // A summary or an ask option, as peers read it: one line, nothing invisible. Angle brackets stay: rendering defuses
 // tags, so "x > 3" keeps its meaning.
 export function cleanLine(s: string): string {
   return dropInvisible(s.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, " ")).replace(/ {2,}/g, " ").trim();
 }
-const MAX_OPTIONS = 20;
-const MAX_OPTION = 200;
 
 // Peer-supplied short text (session names, role descriptions, lease notes) ends up in other people's model context:
 // one line, no markup, bounded.
@@ -381,7 +405,8 @@ function cleanRepo(repo: string): string {
   if (r.length > MAX_REPO || !/^[\x21-\x7e]+$/.test(r) || /[<>"'`$\\]/.test(r)) {
     throw new AxosError(`the code's address is one git address in plain characters, without spaces or quotes, at most ${MAX_REPO} characters`);
   }
-  const leak = findSecret(r);
+  // The query, the fragment and a user:password@ are dropped below anyway; what stays must hold no secret.
+  const leak = findSecret(r.replace(/[?#].*$/, "").replace(/^([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^/@]*@/, "$1"));
   if (leak) throw new AxosError(`the code's address rejected: it looks like it contains a ${leak}`);
   const url = /^([a-z][a-z0-9+.-]*):\/\/(.*)$/i.exec(r);
   if (url) {
@@ -435,12 +460,14 @@ export class Hub {
   readonly vapid: VapidKeys;
   readonly frameOrigins: ReadonlySet<string>;
 
+  readonly limits: Limits;
   constructor(readonly db: Database, opts: HubOptions = {}) {
     this.now = opts.now ?? Date.now;
     this.notifier = opts.notifier ?? nullNotifier;
     this.publicUrl = (opts.publicUrl ?? "").replace(/\/$/, "");
     this.frameOrigins = new Set((opts.frameOrigins ?? []).map((o) => httpsOrigin(o)).filter((o): o is string => !!o));
     this.sendsPerMinute = opts.sendsPerMinute ?? 60;
+    this.limits = { ...DEFAULT_LIMITS, ...opts.limits };
     this.onlineWindowMs = (opts.onlineWindowS ?? 600) * 1000;
     this.sweeps = opts.sweep ?? true;
     const row = opts.linkSecret ? null : this.db.query("SELECT v FROM kv WHERE k = 'link_secret'").get() as { v: string } | null;
@@ -1016,6 +1043,12 @@ export class Hub {
       sessions: (this.db.query("SELECT key FROM sessions WHERE agent_id = ? AND ended_at IS NULL AND kind = 'session'").all(a.id) as { key: string }[])
         .filter((x) => this.isOnline(x.key)).length,
     }));
+  }
+
+  // A person's revoked machines: the record keeps them (a revoked name may be reused by a new login).
+  revokedMachinesOf(human: string): { name: string; created_at: number; last_seen: number | null }[] {
+    return this.db.query("SELECT name, created_at, last_seen FROM agents WHERE human = ? AND revoked = 1 ORDER BY name, created_at").all(human) as
+      { name: string; created_at: number; last_seen: number | null }[];
   }
 
   // A one-time join link for another machine of this person's (seven days); `axos join <link>` there.
@@ -2741,8 +2774,12 @@ export class Hub {
     if (!summary) throw new AxosError("summary is required: one sentence saying what this means, readable without knowing any ids");
     if (summary.length > MAX_SUMMARY) throw new AxosError(`summary is ${summary.length} characters, ${summary.length - MAX_SUMMARY} over the limit of ${MAX_SUMMARY}; shorten it and put detail in body`);
     if (body.length > MAX_BODY) throw new AxosError(`body is ${body.length} characters; the limit is ${MAX_BODY}, link to a git file instead`);
-    const secret = findSecret(`${summary}\n${body}`);
-    if (secret) throw new AxosError(`message rejected: it looks like it contains a ${secret}. Never send secrets through AXOS.`);
+    const secret = secretRefusal(summary, body);
+    if (secret) {
+      // A refused send counts against the sender's rate too: the content check is the costly part (security re-read 2026-12-06).
+      if (actor.kind === "agent") this.rateLimit(actor.id);
+      throw new AxosError(secret);
+    }
 
     if (input.dedupe_key) {
       const dup = this.db.query("SELECT id FROM messages WHERE sender = ? AND dedupe_key = ?").get(sender, input.dedupe_key) as { id: number } | null;
@@ -2960,7 +2997,7 @@ export class Hub {
         const wants = priority === "high" || input.type === "ask" || (other && priority !== "low");
         // Everything from another person's side, asks and urgent ones included, counts against their cap.
         if (wants && (!other || this.otherPushAllowed(human!, to))) {
-          void this.pushToHuman(to, `${this.senderTitle(sender)} (${this.projectName(input.project)})`, summary, `#m${id}`, [],
+          void this.pushToHuman(to, this.phoneTitle("", this.senderTitle(sender), input.project), summary, `#m${id}`, [],
             { priority: priority === "high" ? "high" : "default" });
         }
       }
@@ -3052,8 +3089,11 @@ export class Hub {
     if (!summary) throw new AxosError("summary is required: one sentence saying what this means, readable without knowing any ids");
     if (summary.length > MAX_SUMMARY) throw new AxosError(`summary is ${summary.length} characters, ${summary.length - MAX_SUMMARY} over the limit of ${MAX_SUMMARY}; shorten it and put detail in body`);
     if ((input.body ?? "").length > MAX_BODY) throw new AxosError(`body is ${(input.body ?? "").length} characters; the limit is ${MAX_BODY}, link to a git file instead`);
-    const secret = findSecret(`${summary}\n${input.body ?? ""}`);
-    if (secret) throw new AxosError(`message rejected: it looks like it contains a ${secret}. Never send secrets through AXOS.`);
+    const secret = secretRefusal(summary, input.body ?? "");
+    if (secret) {
+      if (actor.kind === "agent") this.rateLimit(actor.id); // like a refused send (security read 3, L4)
+      throw new AxosError(secret);
+    }
     const r = this.db.query(`INSERT INTO messages (project, sender, sender_human, to_json, type, summary, body, re, priority, created_at, deliver_at, scheduled_json)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(input.project, sender, human, JSON.stringify(input.to), input.type, summary, input.body ?? "", input.re ?? null,
       input.priority ?? "normal", t, at, JSON.stringify({ actor, input: { ...input, deliver_at: undefined } }));
@@ -3253,6 +3293,15 @@ export class Hub {
   }
 
   // How a sender reads in a push title: the role, or the session's name.
+  // A push title names no person beyond the sender, so the project is the only sign of where it came from: the project
+  // stays whole and the sender's name gives way (security read 3 of 0.39.0, M1).
+  private phoneTitle(prefix: string, sender: string, project: string): string {
+    const where = ` (${forPhone(this.projectName(project) ?? project, this.limits.phone_title)})`;
+    const room = this.limits.phone_title - prefix.length - where.length;
+    const who = forPhone(sender, 200);
+    return prefix + (who.length <= room ? who : `${cut(who, Math.max(4, room - 1)).trimEnd()}…`) + where;
+  }
+
   senderTitle(sender: string): string {
     if (sender.startsWith("role:")) return sender.slice(5).split("/")[1]!;
     if (sender.startsWith("session:")) return this.session(holderOf(sender))?.name ?? holderOf(sender);
@@ -4010,9 +4059,12 @@ export class Hub {
     if (card && (input.default_answer !== undefined || input.deadline_s)) throw new AxosError("card cannot go with default_answer or deadline_s: the person answers a card ask themselves");
     const images = this.unclaimedImages(agentId, input.images ?? []);
     const options = (input.options ?? []).map(cleanLine);
-    if (options.length > MAX_OPTIONS) throw new AxosError(`${options.length} options; at most ${MAX_OPTIONS}`);
-    if (options.some((o) => !o || o.length > MAX_OPTION)) throw new AxosError(`every option needs text, at most ${MAX_OPTION} characters each`);
+    const { ask_options: maxOptions, ask_option_chars: maxOption } = this.limits;
+    if (options.length > maxOptions) throw new AxosError(`${options.length} options; at most ${maxOptions}`);
+    if (options.some((o) => !o || o.length > maxOption)) throw new AxosError(`every option needs text, at most ${maxOption} characters each`);
     if (new Set(options).size !== options.length) throw new AxosError("two options read the same; make each one different");
+    const buttons = options.slice(0, 3).map((o) => skeleton(phoneButton(o)));
+    if (new Set(buttons).size !== buttons.length) throw new AxosError("two of the first three options read the same as phone buttons (40 characters); make them differ near the start");
     if (input.default_answer !== undefined) input = { ...input, default_answer: cleanLine(input.default_answer) };
     if (input.default_answer !== undefined && options.length && !options.includes(input.default_answer)) {
       throw new AxosError("default_answer must be one of options");
@@ -4073,14 +4125,34 @@ export class Hub {
     const images = this.askImages(askId).length;
     const summary = this.getMessage(a.message_id)?.summary ?? a.question;
     const link = this.publicUrl ? `${this.publicUrl}/a/${askId}/${this.askSignature(askId)}` : "";
-    const actions: PushAction[] = link ? options.slice(0, 3).map((o) => ({ label: cut(o, 40), url: link, body: o })) : [];
-    const tail = (options.length > 3 ? `\n(${options.length - 3} more options on the page)` : "") +
-      (images ? `\n(${images === 1 ? "an image" : `${images} images`} on the page)` : "") +
-      (decisionOf(a).recommend ? `\nRecommended${this.askerHuman(a) === a.human ? "" : ` (suggested by ${this.askerHuman(a)}'s agent, not checked by AXOS)`}: ${decisionOf(a).recommend}` : "") +
-      (holds(a) ? (a.deadline ? `\n(holds if unanswered by ${when(a.deadline)})` : "")
-        : a.default_answer !== null && a.deadline ? `\n(default "${a.default_answer}", chosen by the agent, at ${when(a.deadline)})` : "");
-    const title = `${reminder ? "Reminder: " : ""}${this.senderTitle(addr(a.asker))} (${this.projectName(a.project)})`;
-    void this.pushToHuman(a.human, title, `${summary}${tail}`, `#m${a.message_id}`, actions, { sequence: askSequence(askId) }).then((ok) => {
+    const actions: PushAction[] = link ? options.slice(0, 3).map((o) => ({ label: phoneButton(o), url: link, body: o })) : [];
+    // The tail is built by weight and never cut inside a line: the default and its time (or "holds"), then who suggested
+    // the recommendation, then the recommendation cut to the room left, then the counts; it leaves the summary at least
+    // 40 characters, and summary plus tail fit the push, so its own cap never cuts (security read 3 of 0.39.0, M2).
+    const max = this.limits.phone_body;
+    let budget = max - 41;
+    const fit = (line: string) => { const s = forPhone(line, max); if (s.length + 1 > budget) return null; budget -= s.length + 1; return s; };
+    const peer = this.askerHuman(a) !== a.human;
+    const outcome = holds(a) ? (a.deadline ? fit(`(holds if unanswered by ${when(a.deadline)})`) : null)
+      : a.default_answer !== null && a.deadline
+        ? fit(`(default "${cut(a.default_answer, 40)}", chosen by the agent, at ${when(a.deadline)})`) ??
+          fit(`(a default chosen by the agent applies at ${when(a.deadline)})`)
+        : null;
+    const rec = decisionOf(a).recommend;
+    const mark = rec && peer ? fit(`(recommendation suggested by ${this.askerHuman(a)}'s agent, not checked by AXOS)`) : null;
+    let recLine: string | null = null;
+    if (rec && (!peer || mark)) {
+      const full = forPhone(`Recommended: ${cut(rec, 80)}`, max);
+      const room = budget - 1;
+      recLine = full.length <= room ? full : room >= 20 ? `${cut(full, room - 1).trimEnd()}…` : null;
+      if (recLine) budget -= recLine.length + 1;
+    }
+    const counts = [options.length > 3 ? fit(`(${options.length - 3} more options on the page)`) : null,
+      images ? fit(`(${images === 1 ? "an image" : `${images} images`} on the page)`) : null];
+    const shownTail = [...counts, mark, recLine, outcome].filter((x): x is string => !!x).join("\n");
+    const title = this.phoneTitle(reminder ? "Reminder: " : "", this.senderTitle(addr(a.asker)), a.project);
+    const shownSummary = forPhone(summary, max - (shownTail ? shownTail.length + 1 : 0));
+    void this.pushToHuman(a.human, title, shownTail ? `${shownSummary}\n${shownTail}` : shownSummary, `#m${a.message_id}`, actions, { sequence: askSequence(askId) }).then((ok) => {
       if (ok && !reminder) this.db.query("UPDATE asks SET pushed_at = ? WHERE id = ? AND pushed_at IS NULL").run(this.now(), askId);
     });
   }
@@ -4111,7 +4183,7 @@ export class Hub {
     const ask = this.db.query("SELECT * FROM asks WHERE id = ?").get(askId) as AskRow | null;
     if (!ask) throw new AxosError(`no ask ${askId}`);
     if (!this.seatsOf(agentId, ask.project, undefined, session).includes(ask.asker)) throw new AxosError(`ask ${askId} was asked by ${ask.asker}, not by you`);
-    if (ask.answer !== null) throw new AxosError(ask.answered_by?.startsWith("withdrawn") || ask.answered_by?.startsWith("check") ? `ask ${askId} is withdrawn already` : `ask ${askId} was already answered by ${ask.answered_by}`);
+    if (ask.answer !== null) throw new AxosError(ask.answered_by?.startsWith("dismissed") ? `ask ${askId} was marked no longer needed by ${ask.human}` : ask.answered_by?.startsWith("withdrawn") || ask.answered_by?.startsWith("check") ? `ask ${askId} is withdrawn already` : `ask ${askId} was already answered by ${ask.answered_by}`);
     const why = oneLine(reason, 200) || "settled elsewhere";
     const t = this.now();
     const said = why;
@@ -4121,13 +4193,41 @@ export class Hub {
     this.settledOnPhone(ask, "Settled elsewhere, no answer needed", said, ask.message_id);
   }
 
+  // The asked person closes a question that no longer needs them. It is not an answer: no option, recommendation or
+  // default is chosen, the deadline's default never applies, and the asker reads a plain outcome, never a yes (suite
+  // rule: an agent never takes this as consent). Same reach as answering: only the person the question was put to.
+  static readonly NOT_NEEDED = "(no longer needed; not an answer)";
+  dismissAsk(human: string, askId: number): void {
+    const ask = this.db.query("SELECT * FROM asks WHERE id = ?").get(askId) as AskRow | null;
+    if (!ask || ask.human !== human) throw new AxosError(`no question ${askId} for you`);
+    if (ask.answer !== null) throw new AxosError(`question ${askId} is settled already`);
+    const t = this.now();
+    if (ask.deadline !== null && ask.deadline <= t && !holds(ask)) throw new AxosError(`question ${askId} is past its deadline; its default${ask.default_answer ? ` (${ask.default_answer})` : ""} stands`);
+    this.db.query("UPDATE asks SET answer = ?, answered_by = ?, answered_at = ? WHERE id = ?").run(Hub.NOT_NEEDED, `dismissed:human:${human}`, t, askId);
+    this.ack(`human:${human}`, [ask.message_id]);
+    let sent: { id: number } = { id: 0 };
+    try {
+      // From the hub, not in the person's name: they pressed a button, they wrote nothing (security re-read 2026-12-06).
+      sent = { id: this.systemMessage(ask.project, this.liveBox(addr(ask.asker)), "note",
+        `${human} marked your question ${askId} as no longer needed. This is not an answer.`,
+        "No option, recommendation or default was chosen, and none applies. If it is still needed, ask again with what changed.",
+        "normal", ask.message_id) };
+    } catch (e) {
+      if (!(e instanceof AxosError)) throw e;
+      this.event(`human:${human}`, "ask.dismiss_undeliverable", ask.project, { ask: askId, reason: e.message });
+    }
+    this.event(`human:${human}`, "ask.dismissed", ask.project, { ask: askId });
+    this.settledOnPhone(ask, "No longer needed", `Told ${this.senderTitle(addr(ask.asker))}; not an answer.`, sent.id || ask.message_id);
+  }
+
   // Stored verbatim. Only the asked human answers.
   answerAsk(human: string, askId: number, answer: string): { message_id: number } {
     const ask = this.db.query("SELECT * FROM asks WHERE id = ?").get(askId) as AskRow | null;
     if (!ask) throw new AxosError(`no ask ${askId}`);
     if (ask.human !== human) throw new AxosError(`ask ${askId} was put to ${ask.human}, not ${human}`);
     if (ask.answer !== null) {
-      throw new AxosError(ask.answered_by?.startsWith("withdrawn") ? `ask ${askId} was settled elsewhere and withdrawn by its asker: ${ask.answer}`
+      throw new AxosError(ask.answered_by?.startsWith("dismissed") ? `ask ${askId} was marked no longer needed`
+        : ask.answered_by?.startsWith("withdrawn") ? `ask ${askId} was settled elsewhere and withdrawn by its asker: ${ask.answer}`
         : `ask ${askId} was already answered by ${ask.answered_by}`);
     }
     if (!answer.trim()) throw new AxosError("answer is empty");
@@ -4218,6 +4318,12 @@ export class Hub {
   private async pushToHuman(human: string, title: string, body: string, anchor: string, actions?: PushAction[],
     opts: { sequence?: string; priority?: "low" | "default" | "high" } = {}): Promise<boolean> {
     const priority = opts.priority ?? "default";
+    // Everything a lock screen shows passes forPhone here, so no caller can forget it. An action's body is the answer
+    // it sends back and stays the option as stored.
+    title = forPhone(title, this.limits.phone_title);
+    body = forPhone(body, this.limits.phone_body);
+    // Labels come made by phoneButton, which the look-alike check tested; cleaning them again would change them.
+    actions = actions?.map((a) => ({ ...a, label: cut(a.label, 40) }));
     const devices = this.webPush ? this.pushDevices(human) : [];
     if (devices.length) {
       const payload: WebPushPayload = {
@@ -4403,15 +4509,33 @@ export class Hub {
       this.pushAsk(a.id, true);
       this.event("axos", "ask.reminded", null, { ask: a.id });
     }
-    // A question without a deadline never settles by itself: after a few days its asker hears that it is still open.
-    for (const a of this.db.query(`SELECT a.* FROM asks a JOIN messages m ON m.id = a.message_id
-      WHERE a.answer IS NULL AND a.deadline IS NULL AND a.stale_at IS NULL AND m.created_at < ?`).all(t - ASK_STALE_MS) as AskRow[]) {
-      this.db.query("UPDATE asks SET stale_at = ? WHERE id = ?").run(t, a.id);
-      this.systemMessage(a.project, this.liveBox(addr(a.asker)), "note",
-        `Ask ${a.id} to ${a.human} has had no answer for ${Math.round(ASK_STALE_MS / 86_400_000)} days; it stays open`,
-        `Question: ${a.question}\n${a.seen_at ? `${a.human} saw it on their page at ${when(a.seen_at)}.` : `${a.human} has not opened it on their page.`} ` +
-        "Ask again in other words, decide without it if you can, or tell your human.", "low", a.message_id);
-      this.event("axos", "ask.stale", a.project, { ask: a.id });
+    // Whoever asked owns the question until it is settled (the person's rule, 2026-12-06): once a day each asker gets
+    // one list of its own questions open for days, with how to close each one that is no longer needed. Questions whose
+    // deadline is still ahead settle by themselves and are left out. A role's list reaches whoever holds the role.
+    const owed = this.db.query(`SELECT a.* FROM asks a JOIN messages m ON m.id = a.message_id
+      WHERE a.answer IS NULL AND m.created_at < ? AND (a.deadline IS NULL OR a.deadline < ?)
+      AND (a.asker_reminded_at IS NULL OR a.asker_reminded_at < ?) ORDER BY a.id`).all(t - ASK_STALE_MS, t, t - ASKER_REMIND_MS) as AskRow[];
+    const byAsker = new Map<string, AskRow[]>();
+    for (const a of owed) byAsker.set(`${a.project}\n${a.asker}`, [...(byAsker.get(`${a.project}\n${a.asker}`) ?? []), a]);
+    for (const list of byAsker.values()) {
+      const days = (a: AskRow) => Math.floor((t - (this.getMessage(a.message_id)?.created_at ?? t)) / 86_400_000);
+      const oldest = Math.max(...list.map(days));
+      const shown = list.slice(0, ASKER_LIST_MAX);
+      const lines = shown.map((a) => `- ask ${a.id} to ${a.human}, ${days(a)} days` +
+        // Whether a person opened their page is told only to their own agents (security read 3, L5).
+        `${this.askerHuman(a) === a.human ? `, ${a.seen_at ? "seen on the page" : "not opened yet"}` : ""}` +
+        `${a.deadline ? ", its date passed and it holds" : ""}: ${oneLine(a.question.split("\n")[0]!, 120)}`);
+      try {
+        this.systemMessage(list[0]!.project, this.liveBox(addr(list[0]!.asker)), "note",
+          `You asked ${list.length === 1 ? "1 question" : `${list.length} questions`} still open, the oldest ${oldest} days: still needed?`,
+          `${lines.join("\n")}${list.length > shown.length ? `\n- and ${list.length - shown.length} more (asks lists them all)` : ""}\n\nEach is yours to close. One that is no longer needed: withdraw_ask with its id and a reason; it ` +
+          "leaves the person's page and phone. One still needed: leave it, or ask again in other words. You get this list once a day while any stays open.",
+          "normal", list.length === 1 ? list[0]!.message_id : undefined);
+      } catch (err) {
+        if (!(err instanceof AxosError)) throw err;
+      }
+      for (const a of list) this.db.query("UPDATE asks SET asker_reminded_at = ?, stale_at = COALESCE(stale_at, ?) WHERE id = ?").run(t, t, a.id);
+      this.event("axos", "ask.asker_reminded", list[0]!.project, { asks: list.map((a) => a.id) });
     }
     // Login links are short-lived; their rows go after a day.
     this.db.query("DELETE FROM login_links WHERE expires_at < ?").run(t - 86_400_000);

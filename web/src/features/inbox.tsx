@@ -35,6 +35,19 @@ export function AskCard({ ask, now, onDone }: { ask: Ask; now: number; onDone: (
       setBusy(false);
     }
   };
+  const dismiss = async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await post("dismiss", { ask: ask.id });
+      toast.success("Marked no longer needed; the asker is told it is not an answer");
+      onDone();
+    } catch (e) {
+      toast.error((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
   return (
     <article id={`m${ask.message_id}`} className="decision-card">
       <div className="mb-5 flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground"><span>{ask.project}</span><span>{ago(ask.created_at, now)}</span></div>
@@ -49,7 +62,10 @@ export function AskCard({ ask, now, onDone }: { ask: Ask; now: number; onDone: (
       {ask.images.map((i) => <a key={i.id} href={`/ui/image/${i.id}`} target="_blank" rel="noreferrer"><img src={`/ui/image/${i.id}`} alt={i.name} className="mt-4 max-h-[70vh] max-w-full rounded-md border" /></a>)}
       <div className="mt-6 flex flex-wrap items-center justify-between gap-3 border-t pt-5">
         <div className="flex flex-wrap gap-2">{ask.options.map((o) => <Button key={o} disabled={busy} variant={o === ask.default_answer ? "default" : "outline"} onClick={() => void answer(o).catch(() => {})}>{o}</Button>)}</div>
-        {!writing && ask.options.length > 0 && <Button variant="ghost" onClick={() => setWriting(true)}>Write a reply <CornerDownLeftIcon /></Button>}
+        <div className="flex flex-wrap gap-2">
+          <Button variant="ghost" disabled={busy} onClick={() => void dismiss()} title="Closes the question without answering it; no option or default is chosen">No longer needed</Button>
+          {!writing && ask.options.length > 0 && <Button variant="ghost" onClick={() => setWriting(true)}>Write a reply <CornerDownLeftIcon /></Button>}
+        </div>
       </div>
       {(writing || !ask.options.length) && <form className="mt-4 space-y-3" onSubmit={(e) => { e.preventDefault(); void answer(text).catch(() => {}); }}><label className="field-label">Your answer<Textarea autoFocus={writing} value={text} onChange={(e) => setText(e.target.value)} placeholder="Answer in your own words…" className="min-h-24 p-3" required /></label><div className="flex justify-end gap-2">{ask.options.length > 0 && <Button variant="ghost" type="button" onClick={() => setWriting(false)}>Cancel</Button>}<Button type="submit" disabled={busy || !text.trim()}>Send answer</Button></div></form>}
     </article>

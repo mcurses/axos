@@ -4,14 +4,16 @@ import { rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDb } from "../src/db.ts";
-import { AxosError, Hub, parseReset } from "../src/hub.ts";
+import { AxosError, Hub, parseLimits, parseReset } from "../src/hub.ts";
 import { ntfyNotifier, type Notifier } from "../src/notify.ts";
 import type { PushDevice, WebPush, WebPushPayload } from "../src/webpush.ts";
 import { renderDigest, renderMessage } from "../src/render.ts";
+import { forPhone, phoneButton, skeleton } from "../src/text.ts";
+import { findSecret, locateSecret } from "../src/secrets.ts";
 
 let t: number;
 let hub: Hub;
-let pushes: { topic: string; title: string; body: string; sequence?: string; priority?: string; actions?: number }[];
+let pushes: { topic: string; title: string; body: string; sequence?: string; priority?: string; actions?: number; labels?: string[] }[];
 let removed: string[];
 // Projects and agents by id, as the hub returns them. Names are labels: alice/shop, alice/dev1.
 let SHOP: string, GAME: string;
@@ -27,7 +29,7 @@ beforeEach(() => {
   pushes = [];
   removed = [];
   const notifier: Notifier = {
-    async push(topic, m) { pushes.push({ topic, title: m.title, body: m.body, sequence: m.sequence, priority: m.priority, actions: m.actions?.length }); },
+    async push(topic, m) { pushes.push({ topic, title: m.title, body: m.body, sequence: m.sequence, priority: m.priority, actions: m.actions?.length, labels: m.actions?.map((a) => a.label) }); },
     async remove(topic, sequence) { removed.push(`${topic} ${sequence}`); },
   };
   hub = new Hub(openDb(":memory:"), { now: () => t, notifier, publicUrl: "https://axos.example" });
@@ -379,6 +381,137 @@ describe("asks", () => {
     expect(hub.asks({ human: "alice", open: true }).find((a) => a.id === long.ask_id)!.question.length).toBeGreaterThan(0);
     expect(refusal(() => hub.askHuman(DEV1, { project: SHOP, human: "alice", question: "Q?", options: Array.from({ length: 21 }, (_, i) => `o${i}`) }))).toContain("at most 20");
     expect(refusal(() => hub.askHuman(DEV1, { project: SHOP, human: "alice", question: "Q?", options: ["x".repeat(201)] }))).toContain("at most 200 characters");
+  });
+
+  test("a push shows no invisible characters, no token and no long value raw", async () => {
+    const hash = "a".repeat(100) + "f00dcafe";
+    const r = hub.askHuman(DEV1, { project: SHOP, human: "alice", question: `Ship \u202Efdp.exe\u202C build ${hash}?`, options: ["ship it", "hold"] });
+    await Bun.sleep(0);
+    const push = pushes.at(-1)!;
+    expect(push.body).toBe("Ship fdp.exe build aaaaaaaaaaaaaaaa…00dcafe?");
+    expect(r.pushed).toBe(true);
+    // Look-alike buttons are refused at send.
+    expect(refusal(() => hub.askHuman(DEV1, { project: SHOP, human: "alice", question: "Q?", options: ["ship the release to every box tonight, plan A", "ship the release to every box tonight, plan B"] }))).toContain("read the same as phone buttons");
+  });
+
+  test("security read 3 of 0.39.0: a title keeps its whole project, a question keeps its default and deadline", async () => {
+    // M1: the sender's name gives way, the project stays.
+    const title = (hub as any).phoneTitle("Reminder: ", "alice/shop maintainer: deploy approval needed right now please", SHOP) as string;
+    expect(title.endsWith(" (alice/shop)")).toBe(true);
+    expect(title.startsWith("Reminder: alice/shop main")).toBe(true);
+    expect(title.length).toBeLessThanOrEqual(60);
+    // M2: a long summary is shortened; the tail (default and its time) reaches the phone whole.
+    hub.askHuman(DEV1, { project: SHOP, human: "alice", question: "Please decide this. ".repeat(14), options: ["yes", "no"], default_answer: "yes", deadline_s: 3600 });
+    await Bun.sleep(0);
+    const body = pushes.at(-1)!.body as string;
+    expect(body.length).toBeLessThanOrEqual(240);
+    expect(body).toMatch(/\(default "yes", chosen by the agent, at [^)]+\)$/);
+    expect(body).toContain("…");
+    // Re-check: a peer's question with every tail line at its longest still ends with the default's time.
+    hub.askHuman(SC, { project: GAME, human: "alice", question: "Q ".repeat(150), options: ["a", "b", "c", "d".repeat(40)],
+      decision: { recommend: "r".repeat(80) }, default_answer: "d".repeat(40), deadline_s: 3600 });
+    await Bun.sleep(0);
+    const peerBody = pushes.at(-1)!.body as string;
+    expect(peerBody.length).toBeLessThanOrEqual(240);
+    expect(peerBody).toMatch(/chosen by the agent, at [^)]+\)$/);
+    expect(peerBody).toContain("suggested by bob's agent");
+  });
+
+  test("forPhone: masks tokens, keeps a URL's host and a path's .., caps length and combining marks", () => {
+    expect(forPhone("key sk-ant-" + "A".repeat(30) + " leaked", 240)).toBe("key «token hidden» leaked");
+    expect(forPhone("see https://evil.example.com/a/b/c/d/e/f/g/h/i/report.pdf now", 240)).toBe("see https://evil.example.com/…/report.pdf now");
+    expect(forPhone("open ../../../../../../../../../../../../etc/passwd", 240)).toBe("open ../../../../../../../../../../../../etc/passwd");
+    expect(forPhone("Z\u0301\u0302\u0303\u0304\u0305", 240)).toBe("Z\u0301\u0302\u0303".normalize("NFKC")); // at most two marks left after normalising
+    expect(forPhone("line one\r\nline two", 240)).toBe("line one\nline two");
+    const long = forPhone("word ".repeat(100), 240);
+    expect(long.length).toBeLessThanOrEqual(240);
+    expect(long.endsWith("… more on the page")).toBe(true);
+    expect(forPhone("t".repeat(10) + " " + "u".repeat(70), 60).length).toBeLessThanOrEqual(60);
+  });
+
+  test("the security re-read (2026-12-06): look-alike buttons, labels sent as checked, link passwords, values with symbols, prose", async () => {
+    expect(refusal(() => hub.askHuman(DEV1, { project: SHOP, human: "alice", question: "Q?", options: ["Approve", "\u0410pprove"] }))).toContain("read the same");
+    expect(skeleton("Yes, d\u0435lete prod")).toBe(skeleton("yes, delete prod"));
+    const h = "0123456789abcdef".repeat(3);
+    const opts = [`Revert to sha ${h}aa`, `Revert to sha ${h}bb`];
+    const r = hub.askHuman(DEV1, { project: SHOP, human: "alice", question: "Which?", options: opts });
+    await Bun.sleep(0);
+    const sent = pushes.filter((p) => p.sequence === `axos-ask-${r.ask_id}`).at(-1)!;
+    expect(sent.labels).toEqual(opts.map(phoneButton)); // sent as checked, not cleaned twice
+    for (const s of ["https://max:correcthorse@x.io", "mongodb://admin:admin@127.0.0.1:27017", "password: `hunter2hunter2`", "set `API_KEY=abc123def456ghi`",
+      "password: P@ss(w0rd)2024!", "password=CorrectHorseBatteryStaple", "DB_PASSWORD=Sup3r$ecret99x", '{"password": "hunterhunter"}']) expect([s, findSecret(s)]).not.toEqual([s, null]);
+    for (const s of ["Basic understanding/knowledge of the code", "Basic src/components/Button.tsx works now", "Bearer src/auth/oauth2/handler",
+      "https://example.com/search?key=my-search-term", "pwd: /Users/someone/code", "Token: refreshed successfully", "the secret: remember to restart",
+      "api_key=config.get('x')"]) expect([s, findSecret(s)]).toEqual([s, null]);
+    expect(forPhone("see https://u:<password>@x.io now", 200)).toBe("see https://x.io now");
+  });
+
+  test("the phone (security read 2026-12-06): buttons, links with passwords, shortening that keeps the meaning", () => {
+    // The look-alike check tests the label the phone shows.
+    const a = "Approve 0123456789abcdef0123456789abcdef01", b = "Approve 0123456789abcdef0123456789abcdef02";
+    expect(phoneButton(a)).toBe(phoneButton(b));
+    expect(refusal(() => hub.askHuman(DEV1, { project: SHOP, human: "alice", question: "Q?", options: [a, b] }))).toContain("read the same as phone buttons");
+    expect(forPhone("rm -rf /Users/someone/code/app-data/production/backups/app.db", 240)).toBe("rm -rf /Users/…/code/app-data/production/backups/app.db");
+    expect(forPhone("link:https://evil.example/aaaaaaaaaaaaaaaa/bbbbbbbbbbb/www.bank.com", 240)).toBe("link:https://evil.example/…/www.bank.com");
+    expect(forPhone("https://a.very.long.subdomain.chain.that.goes.on.and.on.example-bank.com/x", 240)).toEndWith("example-bank.com/…/x");
+    expect(forPhone("https://sam@git.example.com/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/repo.git", 240)).toBe("https://git.example.com/…/repo.git");
+    expect(forPhone("clone https://sam:s3cretpassw0rd@git.example.com/repo.git", 240)).not.toContain("s3cret");
+    // A fullwidth or invisibly split token is refused at send, on its line, and masked on the phone.
+    const wide = "\uff53\uff4b\uff0d\uff41\uff4e\uff54\uff0d" + "\uff41".repeat(24);
+    expect(locateSecret(`line one\nline two ${wide}`)).toEqual({ name: "Anthropic API key", index: 9 });
+    expect(findSecret("sk-ant-\u200b" + "a".repeat(24))).toBe("Anthropic API key");
+    expect(forPhone(wide, 240)).toBe("«token hidden»");
+    // Patterns stay linear on hostile bodies (a quadratic one stalled every send).
+    for (const s of ["eyJ-".repeat(16000), "Bearer " + "a".repeat(64000), "https://" + "a:".repeat(32000), "a-".repeat(32000)]) {
+      const t0 = performance.now();
+      findSecret(s);
+      forPhone(s, 240);
+      expect(performance.now() - t0).toBeLessThan(500);
+    }
+  });
+
+  test("AXOS_LIMITS: caps are defaults an operator changes; a wrong entry stops the start", () => {
+    expect(parseLimits("phone_body=400, ask_options=30")).toEqual({ phone_body: 400, ask_options: 30 });
+    expect(parseLimits(undefined)).toEqual({});
+    expect(() => parseLimits("phone_bdy=4")).toThrow(/known: ask_options/);
+    expect(() => parseLimits("ask_options=0")).toThrow(/from 1 to 50/);
+    expect(() => parseLimits("phone_body=100000")).toThrow(/from 20 to 1000/); // a web push over about 4 KB fails
+    expect(() => parseLimits("constructor=1")).toThrow(/known:/);
+    expect(() => parseLimits("__proto__=1")).toThrow(/known:/);
+    const small = new Hub(openDb(":memory:"), { limits: { ask_options: 2 } });
+    expect(small.limits).toMatchObject({ ask_options: 2, phone_body: 240 });
+  });
+
+  test("secret refusals name the pattern and the spot; shas, ids, uuids and hashes pass (false positives)", () => {
+    const fine = [
+      "landed 2e073b8 and 291378e0c4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9 on main",
+      "see message 15550 and ask 66; session 35dabd9e-de4e-4733-bf41-1e0e45605f16",
+      "sha256 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08 matches",
+      "the token field is empty; api_key: unset; password: <ask alice>",
+      "Bearer auth is configured in docs/CONFIG.md",
+      "https://example.com/search?q=axos&page=2",
+      // References, not values (the suite owner's must-pass group, 2026-12-06).
+      'password = os.environ["DB_PASSWORD"]', 'token = os.getenv("API_TOKEN")', "export API_KEY=$API_KEY", "token: ${GITHUB_TOKEN}",
+      "password: <your password here>", "secret=$(cat ~/.config/app/secret)", "const token = process.env.SERVICE_TOKEN;",
+      "https://hub.example/ui?key=<page-key>", "https://x.example/a?sig=${SIG}", "https://x.example/ui?key=YOUR_PAGE_KEY",
+      "api_key = settings.api_key", "token = get_token()", "password: `pass show db`", "TOKEN={{ secrets.TOKEN }}",
+      "password=xxxxxxxx", "secret: ********", "token: %(token)s",
+      "Bearer authentication-header-value-here", "token: AccessToken", "Basic authentication is off", "git@github.com:org/repo.git",
+      "https://u:<password>@h.example/x", "https://u:$PASS@h.example/x", "DB_PASSWORD=${DB_PASSWORD}", '"password": "<secret>"',
+    ];
+    for (const s of fine) expect(() => hub.send(A, { ...note(["human:alice"], "checking"), body: s })).not.toThrow();
+    const jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+    expect(refusal(() => hub.send(A, { ...note(["human:alice"], "checking"), body: `line one\nauth: ${jwt}` }))).toContain("JSON web token, in the body on line 2");
+    expect(refusal(() => hub.send(A, note(["human:alice"], "open https://x.example/ui?key=abc123defghi")))).toContain("secret in a link, in the summary");
+    expect(refusal(() => hub.send(A, { ...note(["human:alice"], "x"), body: "curl -H 'Authorization: Bearer abcdefghijklmnopqrstuvwxyz012345'" }))).toContain("bearer token");
+    for (const [v, name] of [["https://sam:s3cretpassw0rd@git.example.com/r.git", "password in a link"], ["Authorization: Basic dXNlcjpwYXNzd29yZA==", "basic credentials"],
+      ["sk_live_51HabcdEFGhijkLMNop", "Stripe key"], ["AIzaSyA1234567890abcdefghijklmnopqrstuv", "Google API key"], ["npm_" + "a1".repeat(18), "npm token"],
+      ["hf_" + "Ab1".repeat(11), "Hugging Face token"]]) expect(findSecret(v!)).toBe(name!);
+    for (const v of ["password=hunter2hunter2", 'token: "abcd1234efgh5678"', "API_KEY=JBSWY3DPEHPK3PXP", "PASSWORD: Sommer2026!x", "DB_PASSWORD=Zq81kLm0pp", "GITHUB_TOKEN=abc123def456", '{"password": "Sommer2026!x"}']) {
+      expect(refusal(() => hub.send(A, { ...note(["human:alice"], "x"), body: v }))).toContain("password assignment, in the body on line 1");
+    }
+    // A refused send does not count against the rate: the reworded one goes straight through.
+    expect(() => hub.send(A, { ...note(["human:alice"], "x"), body: "password: <in the vault>" })).not.toThrow();
   });
 
   test("images: raster types by their bytes, the uploader's own on one question, the asked human alone sees them, 30 days", async () => {
@@ -813,7 +946,7 @@ describe("sessions", () => {
 });
 
 describe("an asker's view of its questions", () => {
-  test("pushed, seen on the page, reminded once, stale after three days, answered", async () => {
+  test("pushed, seen on the page, reminded once, listed to its asker daily after three days, answered", async () => {
     const r = hub.askHuman(DEV1, { project: SHOP, human: "alice", question: "Which logo?", options: ["round", "square"], remind_s: 3600 });
     await Bun.sleep(0);
     const row = () => hub.asksOf([DEV1]).find((a) => a.id === r.ask_id)!;
@@ -832,10 +965,15 @@ describe("an asker's view of its questions", () => {
     t += 3 * 86_400_000;
     hub.sweep();
     hub.sweep();
-    const told = hub.inbox(`agent:${DEV1}`).filter((m) => m.summary.startsWith(`Ask ${r.ask_id} to alice has had no answer for 3 days`));
-    expect(told).toHaveLength(1);
-    expect(told[0]!).toMatchObject({ priority: "low", re: r.message_id });
-    expect(told[0]!.body).toContain("alice saw it on their page at");
+    // The asker owns its open question: one list a day, with how to close it, until it is settled.
+    const lists = () => hub.inbox(`agent:${DEV1}`).filter((m) => m.summary.startsWith("You asked 1 question still open"));
+    expect(lists()).toHaveLength(1);
+    expect(lists()[0]!).toMatchObject({ priority: "normal", re: r.message_id });
+    expect(lists()[0]!.body).toContain(`ask ${r.ask_id} to alice, 3 days, seen on the page`);
+    expect(lists()[0]!.body).toContain("withdraw_ask");
+    t += 86_400_000 + 1;
+    hub.sweep();
+    expect(lists()).toHaveLength(2);
     hub.answerAsk("alice", r.ask_id, "round");
     expect(hub.asksOf([DEV1])[0]).toMatchObject({ id: r.ask_id, answer: "round", stale_at: expect.any(Number) });
     expect(hub.asksOf([SC])).toEqual([]);
@@ -1412,6 +1550,8 @@ describe("from a machine (axos project, axos machine)", () => {
     expect(() => hub.renameMachine("bob", "dev1", "x")).toThrow("you have no machine 'dev1'");
     hub.revokeMachine("alice", "laptop", DEV1);
     expect(hub.machinesOf("alice").map((m) => m.name)).toEqual(["dev1"]);
+    expect(hub.revokedMachinesOf("alice").map((m) => m.name)).toEqual(["laptop"]); // the record keeps it
+    expect(hub.revokedMachinesOf("bob")).toEqual([]); // not another person's
     expect(hub.addMachine("bob").code).toMatch(/^axosinv_/);
   });
 
@@ -3085,6 +3225,71 @@ describe("an ask as a decision record", () => {
     t += 120_000;
     hub.sweep();
     expect(hub.asksOf([DEV1]).find((a) => a.id === p.ask_id)!.answered_by).toBe("default (deadline passed)");
+  });
+});
+
+describe("an asker owns its questions", () => {
+  test("open questions are listed to their asker once a day, together; a settled one leaves the list", () => {
+    const a = hub.askHuman(DEV1, { project: SHOP, human: "alice", question: "Which logo?", options: ["round", "square"] });
+    const b = hub.askHuman(DEV1, { project: SHOP, human: "alice", question: "Ship friday?", options: ["yes", "no"] });
+    const soon = hub.askHuman(DEV1, { project: SHOP, human: "alice", question: "Merge?", options: ["yes", "no"], default_answer: "no", deadline_s: 30 * 86_400 });
+    t += 3 * 86_400_000 + 1;
+    hub.sweep();
+    const lists = () => hub.inbox(`agent:${DEV1}`).filter((m) => m.summary.startsWith("You asked"));
+    expect(lists()).toHaveLength(1);
+    expect(lists()[0]!.summary).toContain("2 questions still open");
+    expect(lists()[0]!.body).toContain(`ask ${a.ask_id} to alice`);
+    expect(lists()[0]!.body).toContain(`ask ${b.ask_id} to alice`);
+    expect(lists()[0]!.body).not.toContain(`ask ${soon.ask_id} `); // its deadline is ahead: it settles by itself
+    hub.sweep();
+    expect(lists()).toHaveLength(1); // not twice a day
+    hub.withdrawAsk(DEV1, a.ask_id, "decided in chat");
+    t += 86_400_000 + 1;
+    hub.sweep();
+    expect(lists()).toHaveLength(2);
+    expect(lists().at(-1)!.body).not.toContain(`ask ${a.ask_id} `);
+    expect(lists().at(-1)!.summary).toContain("1 question still open");
+    expect(lists().at(-1)!.body).toContain("not opened yet"); // her own agent may know she has not looked
+  });
+
+  test("another person's agent is not told whether the person opened their page", () => {
+    const q = hub.askHuman(SC, { project: GAME, human: "alice", question: "Which map?", options: ["north", "south"] });
+    t += 3 * 86_400_000 + 1;
+    hub.sweep();
+    const list = hub.inbox(`agent:${SC}`).find((m) => m.summary.startsWith("You asked"))!;
+    expect(list.body).toContain(`ask ${q.ask_id} to alice`);
+    expect(list.body).not.toMatch(/seen on the page|not opened yet/);
+  });
+});
+
+describe("no longer needed", () => {
+  test("the person closes a question without answering it; the asker reads a plain outcome and no default applies", async () => {
+    const r = hub.askHuman(DEV1, { project: SHOP, human: "alice", question: "Rebase or merge?", options: ["rebase", "merge"], default_answer: "merge", deadline_s: 600, remind_s: 300 });
+    await Bun.sleep(0);
+    expect(refusal(() => hub.dismissAsk("bob", r.ask_id))).toContain(`no question ${r.ask_id} for you`); // not the asked person
+    expect(refusal(() => hub.dismissAsk("alice", 999999))).toContain("no question");
+    hub.dismissAsk("alice", r.ask_id);
+    await Bun.sleep(0);
+    expect(hub.asks({ human: "alice", open: true })).toEqual([]);
+    expect(hub.inbox("human:alice", { unreadOnly: true }).map((m) => m.id)).not.toContain(r.message_id);
+    const told = hub.inbox(`agent:${DEV1}`).find((m) => m.re === r.message_id)!;
+    expect(told).toMatchObject({ type: "note", sender: "axos" }); // from the hub: the person pressed a button, wrote nothing
+    expect(told.summary).toContain("not an answer");
+    expect(pushes.at(-1)).toMatchObject({ title: "No longer needed", sequence: `axos-ask-${r.ask_id}` });
+    // The deadline passes: the default is not written, nothing is reminded, nothing more can settle it.
+    t += 3600_000;
+    hub.sweep();
+    expect(hub.asksOf([DEV1]).find((a) => a.id === r.ask_id)).toMatchObject({ answered_by: "dismissed:human:alice", answer: "(no longer needed; not an answer)" });
+    expect(pushes.filter((p) => p.title.startsWith("Reminder"))).toEqual([]);
+    expect(refusal(() => hub.answerAsk("alice", r.ask_id, "merge"))).toContain("marked no longer needed");
+    expect(refusal(() => hub.withdrawAsk(DEV1, r.ask_id, "x"))).toContain("marked no longer needed");
+    expect(refusal(() => hub.dismissAsk("alice", r.ask_id))).toContain("settled already");
+  });
+
+  test("past its deadline the default stands and cannot be dismissed", () => {
+    const r = hub.askHuman(DEV1, { project: SHOP, human: "alice", question: "Rotate?", options: ["yes", "no"], default_answer: "no", deadline_s: 60 });
+    t += 61_000;
+    expect(refusal(() => hub.dismissAsk("alice", r.ask_id))).toContain("default (no) stands");
   });
 });
 

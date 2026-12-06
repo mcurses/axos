@@ -1,6 +1,6 @@
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { openDb } from "./db.ts";
-import { AxosError, decisionOf, Hub, mainRole, iso, quotedPeer, CONDITIONS_MAX, type AskRow, MAX_IMAGE, oneLine, type AgentRow, type InboxItem } from "./hub.ts";
+import { AxosError, decisionOf, Hub, mainRole, iso, quotedPeer, CONDITIONS_MAX, type AskRow, MAX_IMAGE, oneLine, parseLimits, type AgentRow, type InboxItem } from "./hub.ts";
 import { buildMcpServer, type Connection } from "./mcp.ts";
 import { ntfyNotifier } from "./notify.ts";
 import { webPushSender } from "./webpush.ts";
@@ -424,6 +424,7 @@ async function handleMe(hub: Hub, req: Request, agent: AgentRow): Promise<Respon
     return json(JSON.parse(hub.display(JSON.stringify({
       human, machine: agent.name, operator: hub.isOperator(human), projects, pending, here,
       machines: hub.machinesOf(human).map((m) => ({ ...m, this: m.name === agent.name })),
+      revoked_machines: hub.revokedMachinesOf(human),
       remotes: hub.remotesOf(human).map((r) => ({ remote: r.remote, project: hub.projectName(r.project) })),
     }), { agent: agent.id })));
   }
@@ -819,6 +820,7 @@ if (import.meta.main) {
   const hostname = process.env.AXOS_HOST ?? "127.0.0.1";
   const hub = new Hub(openDb(dbPath), {
     publicUrl: process.env.AXOS_PUBLIC_URL,
+    limits: parseLimits(process.env.AXOS_LIMITS),
     linkSecret: process.env.AXOS_LINK_SECRET || undefined,
     // Origins a person may put on their page as a board view; none unless the operator lists them (comma-separated).
     frameOrigins: (process.env.AXOS_FRAME_ORIGINS ?? "").split(",").map((x) => x.trim()).filter(Boolean),

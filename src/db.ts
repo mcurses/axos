@@ -203,7 +203,8 @@ CREATE TABLE IF NOT EXISTS asks (
   stale_at      INTEGER,                       -- no deadline and no answer for days: the asker was told
   action_json   TEXT,                          -- what the hub does on a yes: {"kind":"takeover",project,role,from,to}
   card          TEXT,                          -- where else it can be answered (0.35.0): https://<host>/b/<board>#<widget>/<item>
-  decision_json TEXT                           -- the ask as a decision record: {kind, recommend, waiting_cost, hands}
+  decision_json TEXT,                          -- the ask as a decision record: {kind, recommend, waiting_cost, hands}
+  asker_reminded_at INTEGER                    -- 0.39.0: the asker last heard that it still owns this open question
 );
 CREATE TABLE IF NOT EXISTS attachments (     -- images shown with a question on the human's page; kept 30 days
   id            INTEGER PRIMARY KEY,
@@ -415,7 +416,8 @@ function migrate(db: Database): void {
   column("login_links", "read_only", "INTEGER NOT NULL DEFAULT 0");
   column("asks", "action_json", "TEXT");
   column("asks", "decision_json", "TEXT");
-  column("asks", "card", "TEXT"); // 0.35.0: where else it can be answered, https://<host>/b/<board>#<widget>/<item>
+  column("asks", "card", "TEXT");
+  column("asks", "asker_reminded_at", "INTEGER"); // 0.39.0: the asker's daily list of its own open questions // 0.35.0: where else it can be answered, https://<host>/b/<board>#<widget>/<item>
   column("roles", "open", "INTEGER DEFAULT 0");
   column("sessions", "tree", "TEXT");
   for (const col of ["dark_since", "dark_until", "dark_told", "remote_control"]) column("sessions", col, "INTEGER");
