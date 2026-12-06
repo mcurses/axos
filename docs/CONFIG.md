@@ -72,6 +72,7 @@ These are constants in the code, not settings:
 | 60 sends per minute per agent | hub |
 | Summary 300 characters, body 64000 characters | hub |
 | `wait` at most 240 seconds | hub |
+| `axos watch`: grace default 2 minutes; the hub holds each poll at most 55 s and checks every 2 s; at most 20 roles per call and 4 open calls per machine; the command retries a dropped connection with a backoff up to 60 s | server, CLI |
 | Lease time 30 s to 24 h, default 30 min | hub |
 | Event stream heartbeat 25 s; housekeeping every 15 s | server |
 | Hook body at most 65536 characters | server |

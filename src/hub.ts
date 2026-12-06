@@ -1490,11 +1490,12 @@ export class Hub {
 
   // ---------------------------------------------------------------- auth & presence
 
-  authenticateAgent(token: string): AgentRow | null {
+  // touch false: a request that must not make the agent count as present (a watcher's long-poll, `axos watch`).
+  authenticateAgent(token: string, touch = true): AgentRow | null {
     const a = this.db.query("SELECT id, human, name, revoked, created_at, last_seen FROM agents WHERE token_hash = ?")
       .get(hashSecret(token)) as AgentRow | null;
     if (!a || a.revoked) return null;
-    this.touch(a.id);
+    if (touch) this.touch(a.id);
     return a;
   }
 
@@ -1594,6 +1595,62 @@ export class Hub {
   // Can a holder take a message now and act on it: online and not out of its limit.
   canRead(holder: string): boolean {
     return this.isOnline(holder) && !this.dark(holder);
+  }
+
+  // `axos watch`: for each role asked, whether mail waits there that no one will read unless something starts a reader.
+  // That is: delivered to the role, neither shown nor handled, older than the grace, and the role is vacant or its holder,
+  // a session of the asker's own person, cannot be reached now (away, ended, out of its limit, or connected without a
+  // wake-up). A role held by another person's session is never reported: a session the watcher starts could not take
+  // it, so reporting it would only start sessions in a loop. Counts only, never a sender, summary or body. The watcher
+  // holds no role and has no session, so asking never makes anyone a reader. Only roles the asker could hold are
+  // watched: not another person's main seat, nothing in a project it is not a member of; those, and roles that do not
+  // exist, are refused alike, so nobody learns another person's traffic (security review 2026-12-06).
+  watchTargets(agentId: string, refs: string[]): { project: string; role: string }[] {
+    const human = this.humanOf(agentId)!;
+    return refs.map((ref) => {
+      const r = ref.trim().replace(/^role:/, "");
+      const cut = r.lastIndexOf("/");
+      const project = cut > 0 ? this.projectId(r.slice(0, cut), this.projectsOf(agentId)) : null;
+      let role = r.slice(cut + 1);
+      if (role === MAIN_ROLE) role = mainRole(human);
+      if (!project || !this.isMember(agentId, project) || (isMainRole(role) && role !== mainRole(human)) ||
+          !this.db.query("SELECT 1 FROM roles WHERE project = ? AND role = ?").get(project, role)) {
+        throw new AxosError(`no role '${oneLine(ref, 120)}' in a project of yours; name it as <owner>/<project>/<role>`);
+      }
+      return { project, role };
+    });
+  }
+
+  watchReady(agentId: string, targets: { project: string; role: string }[], graceMs: number): { role: string; waiting: number; oldest_s: number; needs_answer: boolean; holder: string }[] {
+    const t = this.now();
+    const human = this.humanOf(agentId)!;
+    const out: { role: string; waiting: number; oldest_s: number; needs_answer: boolean; holder: string }[] = [];
+    for (const { project, role } of targets) {
+      const holder = (this.db.query("SELECT holder FROM roles WHERE project = ? AND role = ?").get(project, role) as { holder: string | null } | null)?.holder ?? null;
+      if (holder && (this.humanOfHolder(holder) !== human || this.reachable(holder))) continue;
+      const w = this.db.query(
+        `SELECT COUNT(*) AS n, MIN(m.created_at) AS oldest, MAX(m.type IN ('ask', 'request')) AS needs FROM deliveries d JOIN messages m ON m.id = d.message_id
+          WHERE d.recipient = ? AND d.shown_at IS NULL AND d.acked_at IS NULL`,
+      ).get(`role:${project}/${role}`) as { n: number; oldest: number | null; needs: number | null };
+      if (!w.n || w.oldest === null || t - w.oldest < graceMs) continue;
+      // Why nobody reads it, so the caller knows what a start can do: resume the holder (away), wait (out of its limit),
+      // or know that a new session would need the holder's seat given back (cannot be woken).
+      const why = !holder ? "vacant" : !this.isOnline(holder) ? "away" : this.dark(holder) ? "out of its limit" : "cannot be woken";
+      out.push({ role: `${project}/${role}`, waiting: w.n, oldest_s: Math.round((t - w.oldest) / 1000), needs_answer: !!w.needs, holder: why });
+    }
+    return out;
+  }
+
+  watchRoles(agentId: string, refs: string[], graceMs: number) {
+    return this.watchReady(agentId, this.watchTargets(agentId, refs), graceMs);
+  }
+
+  // Whether a holder takes a message now without anyone starting it: a session with an open stream whose host wakes on
+  // a ring, not out of its limit; a program (no session) when it can read.
+  private reachable(holder: string): boolean {
+    if (!this.canRead(holder)) return false;
+    if (!holder.includes("#")) return true;
+    return this.streams.has(holder) && this.session(holder)?.wakes !== 0;
   }
 
   // The session's turn ended on an API error (its StopFailure hook). A usage limit or account error marks it unable to

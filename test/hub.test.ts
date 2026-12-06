@@ -1000,6 +1000,69 @@ describe("what counts as the human's word (2026-11-03 trust fix)", () => {
     expect(() => hub.releaseRole(DEV1, SHOP, "desk", same)).toThrow("you do not hold role 'desk'");
   });
 
+  test("watch names a role whose mail nobody will read without a start, with counts only; outsiders learn nothing (2026-12-06)", () => {
+    hub.defineRole(SHOP, "desk");
+    const box = `role:${SHOP}/desk`;
+    const watch = (grace = 120_000) => hub.watchRoles(DEV3, ["alice/shop/desk"], grace);
+    // Vacant, nothing waiting: nothing to report.
+    expect(watch()).toEqual([]);
+    const m = hub.send(A, { ...note(["role:desk"], "secret summary"), type: "ask" as const });
+    // Inside the grace: not yet.
+    t += 60_000;
+    expect(watch()).toEqual([]);
+    t += 90_000;
+    const r = watch();
+    expect(r).toEqual([{ role: `${SHOP}/desk`, waiting: 1, oldest_s: 150, needs_answer: true, holder: "vacant" }]);
+    expect(JSON.stringify(r)).not.toContain("secret");
+    // A holder with an open stream whose host wakes: it will read; nothing to report.
+    const holder = opened(DEV1, { client_session: "f1f1f1f1-0000-0000-0000-000000000000", project: SHOP, name: "desk-a" });
+    hub.claimRole(DEV1, SHOP, "desk", undefined, holder);
+    hub.streamOpened(holder, true);
+    expect(watch()).toEqual([]);
+    // Connected but its host cannot be woken: reported.
+    hub.streamClosed(holder, true);
+    hub.streamOpened(holder, false);
+    expect(watch().map((x) => [x.waiting, x.holder])).toEqual([[1, "cannot be woken"]]);
+    // Out of its usage limit: reported.
+    hub.streamClosed(holder, false);
+    hub.streamOpened(holder, true);
+    hub.db.query("UPDATE sessions SET dark_since = ? WHERE key = ?").run(t, holder);
+    expect(watch().map((x) => x.holder)).toEqual(["out of its limit"]);
+    hub.db.query("UPDATE sessions SET dark_since = NULL WHERE key = ?").run(holder);
+    // Away (no stream, silent): reported. Once shown, it no longer counts.
+    hub.streamClosed(holder, true);
+    t += 3_600_000;
+    expect(watch().map((x) => x.holder)).toEqual(["away"]);
+    hub.markShown([box], [m.id]);
+    expect(watch()).toEqual([]);
+    // Watching changes nothing: no delivery touched, no role taken.
+    expect(hub.roles(SHOP).find((x) => x.role === "desk")!.holder).toBe(holder);
+    // An outsider (bob, not in shop) gets the same refusal as for a role that does not exist; so does a bare name.
+    const outsider = refusal(() => hub.watchRoles(SC, ["alice/shop/desk"], 0));
+    const missing = refusal(() => hub.watchRoles(DEV3, ["alice/shop/nosuch"], 0));
+    expect(outsider).toMatch(/no role 'alice\/shop\/desk' in a project of yours/);
+    expect(missing).toMatch(/no role 'alice\/shop\/nosuch' in a project of yours/);
+    expect(() => hub.watchRoles(DEV3, ["desk"], 0)).toThrow(/no role 'desk'/);
+    // A linked project's agent is not a member either.
+    hub.linkProjects(SHOP, GAME);
+    expect(() => hub.watchRoles(SC, ["alice/shop/desk"], 0)).toThrow(/no role/);
+    // Another person's main seat, in a project both are in: refused like an unknown role; `main` is one's own.
+    hub.defineRole(GAME, "main.alice", "alice's main seat", true);
+    hub.defineRole(GAME, "main.bob", "bob's main seat", true);
+    expect(() => hub.watchRoles(SC, ["alice/game/main.alice"], 0)).toThrow(/no role 'alice\/game\/main.alice' in a project of yours/);
+    expect(hub.watchRoles(SC, ["alice/game/main"], 0)).toEqual([]);
+    expect(hub.watchRoles(DEV1, ["alice/game/main"], 0)).toEqual([]);
+    // A role held by another person's session that cannot read: never reported to this person, whose sessions could not
+    // take it anyway; reported to the holder's own person.
+    hub.defineRole(GAME, "modder");
+    const bobs = opened(SC, { client_session: "f9f9f9f9-0000-0000-0000-000000000000", project: GAME, name: "mod-b" });
+    hub.claimRole(SC, GAME, "modder", undefined, bobs);
+    hub.send(A, { ...note(["role:modder"], "for the modder", GAME) });
+    t += 3_600_000;
+    expect(hub.watchRoles(DEV1, ["alice/game/modder"], 0)).toEqual([]);
+    expect(hub.watchRoles(SC, ["alice/game/modder"], 0).length).toBe(1);
+  });
+
   test("a read-only login made from a link only reads", () => {
     const l = hub.createLoginLink("alice", 600, { readOnly: true });
     const { key } = hub.redeemLoginLink(l.token, "program: x");

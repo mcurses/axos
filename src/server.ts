@@ -653,6 +653,7 @@ async function handleAnswerLink(hub: Hub, req: Request, path: string): Promise<R
 }
 
 export function makeFetch(hub: Hub) {
+  const watching = new Map<string, number>(); // open `axos watch` polls per agent
   return async (req: Request): Promise<Response> => {
     const url = new URL(req.url);
     const path = url.pathname;
@@ -671,10 +672,13 @@ export function makeFetch(hub: Hub) {
     }
     const join = /^\/join\/(axosinv_[A-Za-z0-9_-]+)$/.exec(path);
     if (join) return handleJoinPage(hub, url, join[1]!);
-    if (path === "/mcp" || path === "/mcp/" || path === "/events" || path === "/api/hook" || path === "/api/landed" || path === "/api/whoami" || path === "/api/me" || path === "/api/projects" || path === "/api/unshown" || path === "/api/attach" || path === "/api/inbox" || path === "/api/asks" || path === "/api/health" || path === "/api/undelivered") {
+    if (path === "/mcp" || path === "/mcp/" || path === "/events" || path === "/api/hook" || path === "/api/landed" || path === "/api/whoami" || path === "/api/me" || path === "/api/projects" || path === "/api/unshown" || path === "/api/attach" || path === "/api/inbox" || path === "/api/asks" || path === "/api/health" || path === "/api/undelivered" || path === "/api/watch") {
       const token = bearer(req);
-      const agent = token ? hub.authenticateAgent(token) : null;
+      // A watcher is no presence: its long-poll must not make its machine count as connected (security review 2026-12-06).
+      const agent = token ? hub.authenticateAgent(token, path !== "/api/watch") : null;
       if (!agent) return unauthorized();
+      // A watcher opens no session, so a session header there is refused rather than opened (security review 2026-12-06).
+      if (path === "/api/watch" && (req.headers.get("x-axos-session") || req.headers.get("x-axos-script"))) return json({ error: "axos watch runs without a session" }, 400);
       let conn: Connection;
       try {
         conn = connection(hub, req, agent);
@@ -701,6 +705,33 @@ export function makeFetch(hub: Hub) {
         const asked = Number(url.searchParams.get("since"));
         const since = Number.isFinite(asked) && asked > 0 ? Math.max(asked, hub.now() - 30 * 86_400_000) : hub.now() - 86_400_000;
         return json(JSON.parse(hub.display(JSON.stringify(hub.undelivered(since)), { agent: agent.id })));
+      }
+      // `axos watch`: waits up to ?wait= seconds (at most 55) until one of the ?role= roles has mail nobody will read
+      // without a start (Hub.watchRoles), then answers with the counts. Holds no role and is no reader.
+      if (path === "/api/watch") {
+        const refs = url.searchParams.getAll("role").slice(0, 20);
+        if (!refs.length) return json({ error: "name at least one role: ?role=<owner>/<project>/<role>" }, 400);
+        // Seconds, each clamped; absent or not a number means the default (0 is a real value for both).
+        const secs = (k: string, dflt: number, max: number) => { const v = Number(url.searchParams.get(k) ?? NaN); return Math.min(Math.max(Number.isFinite(v) ? v : dflt, 0), max); };
+        const grace = secs("grace", 120, 86_400) * 1000;
+        const until = Date.now() + secs("wait", 50, 55) * 1000;
+        // At most 4 open watches per machine: one watcher per machine is the design; a few cover a restart's overlap.
+        if ((watching.get(agent.id) ?? 0) >= 4) return json({ error: "this machine already has 4 watches open; one watcher per machine follows all its roles" }, 429);
+        watching.set(agent.id, (watching.get(agent.id) ?? 0) + 1);
+        try {
+          const targets = hub.watchTargets(agent.id, refs);
+          for (;;) {
+            const ready = hub.watchReady(agent.id, targets, grace);
+            if (ready.length || Date.now() >= until || req.signal.aborted) return json(JSON.parse(hub.display(JSON.stringify({ ready }), { agent: agent.id })));
+            await Bun.sleep(2000);
+          }
+        } catch (e) {
+          if (e instanceof AxosError) return json({ error: hub.display(e.message, { agent: agent.id }) }, 404);
+          throw e;
+        } finally {
+          const n = (watching.get(agent.id) ?? 1) - 1;
+          if (n > 0) watching.set(agent.id, n); else watching.delete(agent.id);
+        }
       }
       // `axos use --new`: a project for this agent's human, made from the machine, then linked there.
       if (path === "/api/projects") {

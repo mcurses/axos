@@ -1966,6 +1966,13 @@ test("the machine's command: bare axos in words, project and machine commands, a
     const start = await run("dev3", two, ["hook", "start"], JSON.stringify({ session_id: "aaaabbbb-1111-2222-3333-444444444444", cwd: two }));
     expect(start.out).toContain("is connected to alice/shop, as on your other machine");
     expect(config("dev3").folders).toEqual([{ remote: "github.com/alice/shop", project: "alice/shop", name: "alice/shop" }]);
+    // A host's placeholder tab title ("New session" in the desktop app) is not taken as the session's name; a real one is.
+    const named = async (sid: string, title: string) => {
+      await run("dev3", two, ["hook", "start"], JSON.stringify({ session_id: sid, cwd: two, session_title: title }));
+      return (hub.db.query("SELECT name FROM sessions WHERE client_session = ?").get(sid) as { name: string | null }).name;
+    };
+    expect(await named("ccccdddd-1111-2222-3333-444444444444", "New session")).not.toBe("New session");
+    expect(await named("eeeeffff-1111-2222-3333-444444444444", "fix the login")).toBe("fix the login");
     // Disconnected on dev1: forgotten for the person.
     expect((await run("dev1", one, ["use", "--none"])).out).toContain("Disconnected github.com/alice/shop");
     expect(hub.remotesOf("alice")).toEqual([]);
@@ -2061,6 +2068,58 @@ test("the hub's health numbers: the operator's route only, and metadata only", a
   expect(old.since).toBeGreaterThan(Date.now() - 31 * 86_400_000);
 
 });
+
+test("axos watch: waits for role mail nobody will read, prints counts only, exits 2 for an outsider (2026-12-06)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "axos-watch-"));
+  try {
+    hub.defineRole(SHOP, "night-desk");
+    hub.addHuman("otto");
+    const otto = hub.addAgent("otto", "box", []);
+    const cli = (token: string, ...args: string[]) => {
+      writeFileSync(join(dir, "token"), `${token}\n`);
+      writeFileSync(join(dir, "config.json"), JSON.stringify({ url: base, token_file: join(dir, "token") }));
+      return Bun.spawn(["bun", join(import.meta.dir, "..", "plugin", "bin", "axos.ts"), "watch", ...args], { env: { ...process.env, AXOS_CONFIG: join(dir, "config.json") }, stdout: "pipe", stderr: "pipe" });
+    };
+    // Nothing waiting: the route answers an empty list when its wait runs out.
+    const empty = await (await fetch(`${base}/api/watch?role=alice/shop/night-desk&wait=0`, { headers: { Authorization: `Bearer ${tokens.dev1}` } })).json() as { ready: unknown[] };
+    expect(empty.ready).toEqual([]);
+    // The command blocks, then reports once mail waits at the vacant role.
+    const p = cli(tokens.dev3, "--role", "night-desk", "--project", "alice/shop", "--grace", "0");
+    await Bun.sleep(300);
+    const secret = "watch-summary-must-not-travel";
+    hub.send({ kind: "agent", id: hub.agentId("alice/dev1")!, human: "alice" }, { project: SHOP, to: ["role:night-desk"], type: "request", summary: secret, body: secret });
+    expect(await p.exited).toBe(0);
+    const out = await new Response(p.stdout).text();
+    expect(out).not.toContain(secret);
+    expect(JSON.parse(out)).toMatchObject({ ready: [{ role: "alice/shop/night-desk", waiting: 1, needs_answer: true }] });
+    // An outsider and an unknown role: the same refusal, exit 2, nothing about the project.
+    const o = cli(otto.token, "--role", "alice/shop/night-desk");
+    expect(await o.exited).toBe(2);
+    const oErr = await new Response(o.stderr).text();
+    expect(oErr).toContain("no role 'alice/shop/night-desk' in a project of yours");
+    const u = cli(tokens.dev3, "--role", "alice/shop/nosuch");
+    expect(await u.exited).toBe(2);
+    expect(cli(tokens.dev3).exited).resolves.toBe(2);
+    // A watch does not make its machine count as present (security review 2026-12-06).
+    const seen = () => (hub.db.query("SELECT last_seen FROM agents WHERE id = ?").get(otto.id) as { last_seen: number | null }).last_seen;
+    hub.addHumanToProject("otto", SHOP);
+    const before = seen();
+    await fetch(`${base}/api/watch?role=alice/shop/night-desk&wait=0`, { headers: { Authorization: `Bearer ${otto.token}` } });
+    expect(seen()).toBe(before);
+    // A session header is refused, not opened; at most 4 open watches per machine, and closed ones free their place.
+    expect((await fetch(`${base}/api/watch?role=alice/shop/night-desk&wait=0`, { headers: { Authorization: `Bearer ${otto.token}`, "x-axos-session": "abababab-0000" } })).status).toBe(400);
+    const ac = new AbortController();
+    const held = [1, 2, 3, 4].map(() => fetch(`${base}/api/watch?role=alice/shop/night-desk&wait=3&grace=86400`, { headers: { Authorization: `Bearer ${otto.token}` }, signal: ac.signal }).catch(() => null));
+    await Bun.sleep(300);
+    expect((await fetch(`${base}/api/watch?role=alice/shop/night-desk&wait=0`, { headers: { Authorization: `Bearer ${otto.token}` } })).status).toBe(429);
+    ac.abort();
+    await Promise.all(held);
+    await Bun.sleep(2_500);
+    expect((await fetch(`${base}/api/watch?role=alice/shop/night-desk&wait=0`, { headers: { Authorization: `Bearer ${otto.token}` } })).status).toBe(200);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 30_000);
 
 test("a session started while the hub is away still gets its tools: the handshake retries, then answers from the last copy", async () => {
   const dir = mkdtempSync(join(tmpdir(), "axos-dark-"));

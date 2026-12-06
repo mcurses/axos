@@ -290,7 +290,12 @@ interface Identity {
   roles: string[] | null; // mirrored from the local role system
 }
 
-function identity(sessionId: string | undefined, cwd: string | undefined, name?: string | null): Identity | null {
+// A host's placeholder title is not a name: every new window of the desktop app's Code tab is called "New session",
+// and taking that would give all of them one name that says nothing; the hub then names the session itself.
+const PLACEHOLDER_TITLE = /^(new session|untitled|new chat)$/i;
+
+function identity(sessionId: string | undefined, cwd: string | undefined, title?: string | null): Identity | null {
+  const name = title && !PLACEHOLDER_TITLE.test(title.trim()) ? title : null;
   const c = config();
   if (!c || !sessionId) return null;
   const t = token(c);
@@ -1764,6 +1769,40 @@ async function undeliveredCmd(args: string[]): Promise<void> {
   console.log(lines.join("\n"));
 }
 
+// `axos watch --role <owner>/<project>/<role> [--role …] [--project <p>] [--grace <minutes>]`: blocks until mail for one of
+// the roles waits that nobody will read unless a reader is started (vacant, or the holder cannot be reached now), then
+// prints one JSON line of counts and exits 0, for a supervisor that starts the role's session. A bare role name takes
+// --project. Never a sender, summary or body; it holds no role. Exit 2 on a refusal (unknown role, token); a dropped
+// connection is retried, so a sleeping machine or a hub restart does not end the watch.
+async function watchCmd(args: string[]): Promise<void> {
+  const usage = "usage: axos watch --role <owner>/<project>/<role> [--role …] [--project <project>] [--grace <minutes>]";
+  const values = (k: string) => args.flatMap((a, i) => (a === k && args[i + 1] !== undefined ? [args[i + 1]!] : []));
+  const project = values("--project")[0];
+  const roles = values("--role").map((r) => (r.includes("/") || !project ? r : `${project}/${r}`));
+  const graceArg = values("--grace")[0];
+  const grace = graceArg === undefined ? 2 : Number(graceArg);
+  if (!roles.length || !Number.isFinite(grace) || grace < 0) { console.error(usage); process.exit(2); }
+  const { c, t } = setUp();
+  const q = new URLSearchParams([...roles.map((r) => ["role", r] as [string, string]), ["grace", String(Math.round(grace * 60))], ["wait", "50"]]);
+  let pause = 2_000;
+  for (;;) {
+    let res: Response;
+    try {
+      res = await fetch(`${c.url.replace(/\/$/, "")}/api/watch?${q}`, { headers: { Authorization: `Bearer ${t}` }, signal: AbortSignal.timeout(70_000) });
+    } catch {
+      await Bun.sleep(pause);
+      pause = Math.min(pause * 2, 60_000);
+      continue;
+    }
+    if (res.status === 401) { console.error(TOKEN_REFUSED); process.exit(2); }
+    const body = (await res.json().catch(() => null)) as { error?: string; ready?: unknown[] } | null;
+    if (res.status === 400 || res.status === 403 || res.status === 404) { console.error(body?.error ?? `the hub refused the watch (${res.status})`); process.exit(2); }
+    if (!res.ok || !body || !Array.isArray(body.ready)) { await Bun.sleep(pause); pause = Math.min(pause * 2, 60_000); continue; }
+    pause = 2_000;
+    if (body.ready.length) { console.log(JSON.stringify({ ready: body.ready })); process.exit(0); }
+  }
+}
+
 // ---------------------------------------------------------------- help
 
 // `axos <command> --help` (or `axos help <command>`): what the command does and the noun behind it, in a few lines.
@@ -1825,6 +1864,14 @@ const HELP: Record<string, string> = {
   undelivered: `axos undelivered [--since <ISO date, e.g. 2026-11-07T09:30:00+01:00>] [--json]
   The operator's: every message that reached no reader (not shown within an hour and not handled, or expired unread),
   with its cause; who sent it, to whom, when (--json has the send times). Never what it said. At most the last 30 days.`,
+  watch: `axos watch --role <owner>/<project>/<role> [--role …] [--project <project>] [--grace <minutes>]
+  Waits until a role of yours has mail that nobody will read unless a session is started for it: the role is vacant,
+  or its holder is away, out of its limit or cannot be woken; the oldest such message older than the grace (default 2
+  minutes). Then prints one JSON line (each role, how many wait, the oldest's age, whether one asks for an answer, and
+  why nobody reads it: vacant, away, out of its limit, cannot be woken) and
+  exits 0, for a supervisor that starts the role's session. Never who sent it or what it says; it holds no role.
+  Your own roles only: <role> may be main for your main seat; a role another person's session holds is never reported.
+  The same mail is reported again until a session has been shown it, so a supervisor pauses between starts.`,
   "claude-bell": `axos claude-bell --session <Claude session id> [--project <p>] [--claude <path>]
   Wakes a Claude Code session started with claude --bg when mail comes for it (it has no other way to hear it while idle).`,
   "codex-bell": `axos codex-bell --thread <Codex session> [--session <id>] [--project <p>]
@@ -1893,6 +1940,7 @@ else if ((cmd === "link" || cmd === "unlink") && process.argv.length >= 5) {
 }
 else if (cmd === "link" || cmd === "unlink") linkSaysWhich(cmd);
 else if (cmd === undefined) await status().catch((e: Error) => { console.error(e.message); process.exit(1); });
+else if (cmd === "watch") await watchCmd(process.argv.slice(3)).catch((e: Error) => { console.error(e.message); process.exit(2); });
 else if (cmd === "undelivered") await undeliveredCmd(process.argv.slice(3)).catch((e: Error) => { console.error(e.message); process.exit(1); });
 else if (cmd === "project" || cmd === "machine" || cmd === "person" || cmd === "login-link") {
   const f = cmd === "project" ? projectCmd : cmd === "machine" ? machineCmd : cmd === "person" ? personCmd : loginLink;
