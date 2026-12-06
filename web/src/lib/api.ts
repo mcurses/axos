@@ -17,7 +17,8 @@ export interface Session {
 export interface Project {
   // pair: the project of exactly two people, shown under Humans
   id: string; pair: boolean; owner: string | null; brief: string; repo: string; humans: string[]; links: string[]; sessions: Session[];
-  roles: { role: string; description: string; holder: string | null; unread: number; unseen: number }[];
+  roles: { role: string; description: string; holder: string | null; unread: number; unseen: number;
+    last: { summary: string; at: number; from: string } | null; chat: { name: string | null } | null }[];
   leases: { resource: string; holder: string; until: number; note: string }[];
 }
 // push: the hub's key this browser subscribes with (null: the hub cannot push) and the devices registered so far.

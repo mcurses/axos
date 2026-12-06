@@ -190,7 +190,7 @@ async function handleHook(hub: Hub, req: Request, agent: AgentRow, conn: Connect
   if (raw.length > 65_536) return json({ error: "hook body too large" }, 413);
   let parsed: unknown = {};
   try { parsed = JSON.parse(raw || "{}") ?? {}; } catch { return json({ error: "hook body is not JSON" }, 400); }
-  const body = parsed as { event?: string; stop?: boolean; wake?: boolean; prompt?: boolean; error?: string; text?: string; roles?: (string | { role: string; reason?: string; description?: string })[]; roles_managed?: boolean };
+  const body = parsed as { event?: string; stop?: boolean; wake?: boolean; prompt?: boolean; remote?: boolean; error?: string; text?: string; roles?: (string | { role: string; reason?: string; description?: string })[]; roles_managed?: boolean };
   const session = conn.session;
   const firstHook = hub.hooked(session);
   if (body.event === "failure") {
@@ -201,6 +201,8 @@ async function handleHook(hub: Hub, req: Request, agent: AgentRow, conn: Connect
   // unshown and waits for it. Any real hook shows the session working again.
   if (body.wake && hub.dark(session)) return json({ context: "" });
   if (!body.wake) hub.turnWorked(session);
+  // Only a real hook knows its host's state now; a wake-up comes from a process started with the session.
+  if (!body.wake && typeof body.remote === "boolean") hub.remoteControl(session, body.remote);
   const actor = { id: agent.id, session };
   const rolesOf = (sender: string, p: string) => hub.senderShownTo(agent.human, sender) ? hub.rolesHeldBy(sender, p) : [];
   const nameOf = (sender: string) => sender.startsWith("session:") && hub.senderShownTo(agent.human, sender) ? hub.session(sender.slice(8))?.name ?? null : null;

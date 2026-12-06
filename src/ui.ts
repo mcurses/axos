@@ -340,7 +340,7 @@ function state(hub: Hub, human: string, mark = true) {
         unread: x.unread, unseen: x.unseen, roles: x.roles, last_seen: x.last_seen,
       })),
       roles: hub.roles(p).map((r) => ({ role: r.role, description: r.description, holder: r.holder ? hub.label(r.holder) : null,
-        unread: hub.roleUnread(p, r.role), unseen: hub.unshownCount([`role:${p}/${r.role}`]) })),
+        unread: hub.roleUnread(p, r.role), unseen: hub.unshownCount([`role:${p}/${r.role}`]), ...hub.seatFor(human, p, r.role, r.holder) })),
       leases: leases.live.map((l) => ({ resource: l.resource, holder: hub.label(l.holder), until: l.expires_at, note: l.note })),
     };
   });

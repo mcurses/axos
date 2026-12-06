@@ -3939,6 +3939,33 @@ test("a person's conversation with a seat: their lines and the answers in those 
   expect(hub.conversation("alice", GAME, "keeper").map((m) => m.summary)).toEqual(["alice's private line"]);
 });
 
+test("a seat on its person's page: the last answer, and the host's remote control only for their own session (2026-12-06)", () => {
+  hub.defineRole(SHOP, "desk", "answers the person");
+  const k = opened(DEV1, { client_session: "ffff7777-0000-4000-8000-000000000007", project: SHOP, name: "shop-desk" });
+  hub.claimRole(DEV1, SHOP, "desk", undefined, k);
+  const alice = { kind: "human" as const, name: "alice" };
+  const holder = hub.roles(SHOP).find((r) => r.role === "desk")!.holder;
+  expect(hub.seatFor("alice", SHOP, "desk", holder)).toEqual({ last: null, chat: null });
+  const q = hub.send(alice, { project: SHOP, to: ["role:desk"], type: "request", summary: "status?" });
+  hub.send({ ...A, session: k }, { project: SHOP, re: q.id, type: "answer", summary: "tests pass" });
+  hub.remoteControl(k, true);
+  expect(hub.seatFor("alice", SHOP, "desk", holder)).toEqual({ last: { summary: "tests pass", at: t, from: "role:alice/shop/desk" }, chat: { name: "shop-desk" } });
+  // A session gone quiet points at no chat, whatever its last hook said.
+  const was = t;
+  t += 24 * 3600_000;
+  expect(hub.seatFor("alice", SHOP, "desk", holder).chat).toBeNull();
+  t = was;
+  hub.remoteControl(k, false);
+  expect(hub.seatFor("alice", SHOP, "desk", holder).chat).toBeNull();
+  // Another person in the project never learns whether alice's session can be reached from her phone.
+  hub.remoteControl(k, true);
+  hub.addHumanToProject("bob", SHOP);
+  expect(hub.seatFor("bob", SHOP, "desk", holder)).toEqual({ last: null, chat: null });
+  // An ended session offers no chat.
+  hub.endSession(k);
+  expect(hub.seatFor("alice", SHOP, "desk", holder).chat).toBeNull();
+});
+
 test("0.33.0 migration: a database without from_device gains it, its messages kept", () => {
   const path = join(tmpdir(), `axos-device-${process.pid}-${Date.now()}.db`);
   try {
@@ -3950,9 +3977,11 @@ test("0.33.0 migration: a database without from_device gains it, its messages ke
     h.defineRole(p, "desk", "answers");
     const id = h.send({ kind: "human", name: "alice" }, { project: p, to: ["role:desk"], type: "note", summary: "kept" }).id;
     db.exec("ALTER TABLE messages DROP COLUMN from_device");
+    db.exec("ALTER TABLE sessions DROP COLUMN remote_control");
     db.close();
     db = openDb(path);
     expect(db.query("SELECT summary, from_device FROM messages WHERE id = ?").get(id)).toEqual({ summary: "kept", from_device: null });
+    expect((db.query("PRAGMA table_info(sessions)").all() as { name: string }[]).some((c) => c.name === "remote_control")).toBe(true);
     db.close();
   } finally {
     for (const suffix of ["", "-wal", "-shm"]) rmSync(path + suffix, { force: true });

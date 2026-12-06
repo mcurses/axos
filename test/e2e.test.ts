@@ -224,6 +224,14 @@ test("presence tells a session that wakes from one that only listens; an older p
   expect(await hook("plugin/0.1.0", { event: "start" })).toContain(`a newer AXOS plugin (${PLUGIN}) exists than the one this session runs (0.1.0). Tell your human once`);
   expect(await hook("plugin/0.1.0", { event: "start" })).not.toContain("newer AXOS plugin");
   expect(await hook(`plugin/${VERSION}`, { event: "start" })).not.toContain("newer AXOS plugin");
+  // The host's remote control: a real hook sets on or off; a wake-up (a process as old as the session) changes nothing.
+  const rc = () => (hub.db.query("SELECT remote_control FROM sessions WHERE client_session = ?").get("aaaa0005-1111-2222-3333-444444444444") as { remote_control: number | null }).remote_control;
+  await hook(`plugin/${VERSION}`, { remote: true });
+  expect(rc()).toBe(1);
+  await hook(`plugin/${VERSION}`, { wake: true, remote: false });
+  expect(rc()).toBe(1);
+  await hook(`plugin/${VERSION}`, { remote: false });
+  expect(rc()).toBe(0);
 });
 
 test("a session quotes its human only through the plugin's checked call, and the message stays its own", async () => {

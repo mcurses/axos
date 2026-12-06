@@ -4,7 +4,7 @@ This is the contract between a hub and a client. The Claude Code plugin is one c
 script can be another. Everything here is derived from the hub's code (`src/server.ts`, `src/mcp.ts`, `src/hub.ts`,
 `src/render.ts`, `src/version.ts`). Settings are in [CONFIG.md](CONFIG.md).
 
-Current numbers: hub release `0.33.0`, protocol `1`.
+Current numbers: hub release `0.34.0`, protocol `1`.
 
 A client needs only HTTP and JSON. The minimum is a bearer token and `POST /mcp`. Sessions, hooks and the event
 stream are optional extras that make messages arrive without polling.
@@ -489,6 +489,10 @@ Failures: `{"error": "…"}` with 400.
 | `end` | Ends the session (see Authentication). Returns `""`. |
 | `failure` | A turn ended on an API error (Claude Code's StopFailure hook): `error` (its type) and `text` (the error line shown, at most 500 characters). `rate_limit`, `billing_error`, `account_on_hold`, `authentication_failed` and `oauth_org_not_allowed` mark the session as one that cannot read: until the reset the line names (`resets Nov 24, 3am (UTC)`), else until a hook shows it working, at most 7 days. Other types change nothing. Returns `""`. (0.27.0) |
 
+`remote: true|false` on a `start` or `check` (not with `wake`) says whether the host's remote-control connection is on
+(Claude Code sets `CLAUDE_CODE_BRIDGE_SESSION_ID` for hooks while it is); the plugin sends only on or off, never the
+id. The session's own person sees it on their page next to a role the session holds; nobody else does. (0.34.0)
+
 `wake: true` on a `check` says no turn has started (the plugin's wake-up channel): a session that cannot read gets `""`
 and its mail stays unshown. Every other `start` or `check` shows the session working and ends the state. While it
 lasts, presence shows the session as `cannot read until <time>`, a send's result counts its roles as nobody reading,
@@ -640,7 +644,9 @@ id.
 A person's conversation with a seat: `GET /ui/api/conversation?project=<project>&role=<role>` lists the threads they
 started by writing to that role, both ways, newest last (`mine`, and on their own lines `read`: whether a session has
 read it). Only their own mail; a project they are not in is a 404 that names nothing. The page sends such a line with
-`POST /ui/api/send {"project","to":"role:<role>","re","device"}`; `device: "phone"` becomes `from-device` above.
+`POST /ui/api/send {"project","to":"role:<role>","re","device"}`; `device: "phone"` becomes `from-device` above. In `/ui/api/state`, each role carries `last` (the newest answer in
+the person's own conversation with it: `summary`, `at`, `from`) and `chat` (`{"name"}` when the holder is the person's
+own session, online and working, with its remote control on at its last hook, else `null`). (0.34.0)
 
 A one-time link brings a machine onto the hub, and a new person with it. The hub's operator makes one on their page
 ("Invite someone", `POST /ui/api/invite {"name"}`), the admin with `axos invite` (or `axos init` for the first one);

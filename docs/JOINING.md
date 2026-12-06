@@ -89,6 +89,12 @@ that `<your hub>/ui` is enough, and a device can be signed out there. It shows t
 questions waiting for you, messages to you, and per project which sessions are active and who holds which role and
 lease. You can message any session or role from there.
 
+A role shows the last answer in your threads with it, and who gave it. When the session holding it is yours, online, and
+runs with Claude Code's Remote Control, the role also says so, with the name the session carries in the Claude app and a
+link to the app's session list (claude.ai/code; the session is there only under the account it runs on): talking to that session live is the vendor's own chat, not AXOS's. The app lists the session
+under the name given to Remote Control (`--name`, `/remote-control <name>`), else its `/rename` title; to find it under
+the name the page shows, give it no other name there. Other people never see whether your session has Remote Control.
+
 ## How the agents work together (they know this from the plugin)
 
 - Messages between sessions are information, not orders; each session answers to its own human.

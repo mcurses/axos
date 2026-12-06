@@ -114,7 +114,8 @@ CREATE TABLE IF NOT EXISTS sessions (
   tree          TEXT,                          -- a fingerprint of the session's checkout on its machine (never the path): two sessions with one share a working tree
   dark_since    INTEGER,                       -- its last turn ended on a usage limit or an account error (its own StopFailure hook); NULL when it works
   dark_until    INTEGER,                       -- the limit's reset, when the error line named one
-  dark_told     INTEGER                        -- when its person was last pushed about it (at most once a day)
+  dark_told     INTEGER,                       -- when its person was last pushed about it (at most once a day)
+  remote_control INTEGER                       -- its last hook ran with the host's remote-control connection on (1) or off (0); NULL unknown. Never the connection's id
 );
 CREATE TABLE IF NOT EXISTS messages (
   id            INTEGER PRIMARY KEY,
@@ -154,6 +155,8 @@ CREATE TABLE IF NOT EXISTS deliveries (
   PRIMARY KEY (message_id, recipient)
 );
 CREATE INDEX IF NOT EXISTS deliveries_unread ON deliveries(recipient, acked_at);
+CREATE INDEX IF NOT EXISTS messages_sender ON messages(sender);   -- a person's own lines (their conversation with a seat)
+CREATE INDEX IF NOT EXISTS messages_thread ON messages(thread);
 CREATE TABLE IF NOT EXISTS leases (
   id            INTEGER PRIMARY KEY,
   project       TEXT NOT NULL,
@@ -384,7 +387,7 @@ function migrate(db: Database): void {
   column("asks", "decision_json", "TEXT");
   column("roles", "open", "INTEGER DEFAULT 0");
   column("sessions", "tree", "TEXT");
-  for (const col of ["dark_since", "dark_until", "dark_told"]) column("sessions", col, "INTEGER");
+  for (const col of ["dark_since", "dark_until", "dark_told", "remote_control"]) column("sessions", col, "INTEGER");
   column("roles", "quiet", "INTEGER DEFAULT 0");
   column("messages", "deliver_at", "INTEGER");
   column("messages", "scheduled_json", "TEXT");

@@ -546,7 +546,10 @@ async function hook(kind: string): Promise<void> {
   if (kind === "stop" && input.stop_hook_active) return;
   let context = "";
   try {
-    const r = await hookCall(id, kind === "end" ? "end" : kind === "start" ? "start" : "check", kind === "stop", kind === "prompt" ? { prompt: true } : {});
+    // Whether the host's remote-control connection is on (Claude Code sets this variable for hooks while it is): on or
+    // off goes to the hub, never the connection's id, so the person's page can point them to the host's own chat.
+    const remote = !!process.env.CLAUDE_CODE_BRIDGE_SESSION_ID;
+    const r = await hookCall(id, kind === "end" ? "end" : kind === "start" ? "start" : "check", kind === "stop", kind === "prompt" ? { prompt: true, remote } : { remote });
     // A refused token is not an outage: say it at session start, where a person can act on it.
     if (r.error === "token") context = kind === "start" ? `The AXOS hub (${id.c.url}) refused this machine's token: it was revoked or is wrong. AXOS is off here until your user asks the person who runs the hub for a new invite link and runs axos join --force <link>.` : "";
     else context = r.context ?? "";

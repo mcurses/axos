@@ -124,6 +124,9 @@ export function ProjectCard({ p, now, me, people = [], operator = false, onChang
                 <span className="text-muted-foreground">{r.holder ? splitLabel(r.holder).name : "vacant"}</span>
                 {r.unread > 0 && <Badge variant="secondary" className="ml-1 h-4 px-1 text-[10px]">{r.unread} to handle{r.unseen ? `, ${r.unseen} not read` : ""}</Badge>}
                 {r.description && <p className="text-muted-foreground text-xs">{r.description}</p>}
+                {r.last && <p className="truncate text-xs"><span className="text-muted-foreground">Last answer to you, from {splitLabel(r.last.from).name}: </span>{r.last.summary}</p>}
+                {r.chat && <p className="text-xs"><span className="text-muted-foreground">Its session runs with Claude Code’s Remote Control{r.chat.name ? <>, in the Claude app as “{r.chat.name}”</> : ""}. </span>
+                  <a className="underline" href="https://claude.ai/code" target="_blank" rel="noreferrer">Open the Claude app’s sessions</a></p>}
               </li>
             ))}
             {!p.roles.length && <li className="text-muted-foreground">None.</li>}

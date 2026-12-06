@@ -58,6 +58,7 @@ export interface SessionRow {
   roles_at_end: string | null;    // the roles it held when it ended, one per line: '<project id>\t<role>\t<since>'; '' none; NULL ended before 0.26.8
   kind: "session" | "script";
   wakes: number | null;           // what its last event stream said: 1 the host wakes on a ring, 0 it does not, null unknown
+  remote_control?: number | null; // its last hook ran with the host's remote-control connection on (1) or off (0); null unknown
 }
 
 export interface AgentRow {
@@ -1794,6 +1795,12 @@ export class Hub {
   // The session reached the hub through the plugin's hooks: the first time it is marked, and it may take its person's
   // main seat (the connect that opened it came before, and could not).
   // Returns true on the first: the caller then knows no earlier hook, the start one included, reached the hub.
+  // Whether the host's remote-control connection was on at the session's last hook (the plugin reads the host's
+  // documented variable and sends only on or off, never the connection's id). Shown only to the session's own person.
+  remoteControl(key: string, on: boolean): void {
+    this.db.query("UPDATE sessions SET remote_control = ? WHERE key = ?").run(on ? 1 : 0, key);
+  }
+
   hooked(key: string): boolean {
     if (!this.session(key)) return false;
     // Once: later hooks find it marked and cost one indexed update.
@@ -3361,19 +3368,42 @@ export class Hub {
   conversation(human: string, project: string, role: string, limit = 100): (MessageRow & { mine: boolean; read: boolean | null })[] {
     if (!this.humanInProject(human, project)) throw new AxosError(`no role '${role}' in a project of yours`);
     const me = `human:${human}`, box = `role:${project}/${role}`;
+    // The threads first, through the person's own lines (few, indexed); then only those threads' lines. The page asks
+    // this for every role on each refresh, so it must not walk the whole history (security read 2026-12-06, 1).
+    const roots = (this.db.query(`SELECT DISTINCT COALESCE(s.thread, s.id) AS r FROM messages s JOIN deliveries sd ON sd.message_id = s.id
+      WHERE s.sender = ? AND sd.recipient = ?`).all(me, box) as { r: number }[]).map((x) => x.r);
+    if (!roots.length) return [];
+    const ids = JSON.stringify(roots);
     const rows = this.db.query(
       `SELECT m.* FROM messages m
-        WHERE (m.sender = ? OR EXISTS (SELECT 1 FROM deliveries d WHERE d.message_id = m.id AND d.recipient = ?))
-          AND COALESCE(m.thread, m.id) IN (SELECT COALESCE(s.thread, s.id) FROM messages s JOIN deliveries sd ON sd.message_id = s.id
-                                            WHERE s.sender = ? AND sd.recipient = ?)
+        WHERE (m.id IN (SELECT value FROM json_each(?)) OR m.thread IN (SELECT value FROM json_each(?)))
+          AND (m.sender = ? OR EXISTS (SELECT 1 FROM deliveries d WHERE d.message_id = m.id AND d.recipient = ?))
         ORDER BY m.id DESC LIMIT ?`,
-    ).all(me, me, me, box, limit) as MessageRow[];
+    ).all(ids, ids, me, me, limit) as MessageRow[];
     return rows.reverse().map((m) => {
       const mine = m.sender === me;
       // Their own line: has a session read it in the role's mailbox yet (null: it did not go to the role).
       const d = mine ? this.db.query("SELECT shown_at, acked_at FROM deliveries WHERE message_id = ? AND recipient = ?").get(m.id, box) as { shown_at: number | null; acked_at: number | null } | null : null;
       return { ...m, mine, read: d ? d.shown_at !== null || d.acked_at !== null : null };
     });
+  }
+
+  // A seat as its own person sees it on the page: the last answer in their conversation with it, and, when the holder
+  // is a session of theirs whose host's remote-control connection was on at its last hook, the name it carries there.
+  // Another person's holder says nothing of the sort: whether someone's session can be reached from their phone is theirs.
+  // The last answer names its sender: in a shared thread anyone may have answered, not only the role (review 2026-12-06, 2).
+  // The chat line needs the holder online now, working, and of an agent not revoked: a flag from a sleeping session's last
+  // hook would point at a chat nobody is behind (review 2026-12-06, 3).
+  seatFor(human: string, project: string, role: string, holder: string | null): { last: { summary: string; at: number; from: string } | null; chat: { name: string | null } | null } {
+    const lines = this.conversation(human, project, role, 20);
+    const answer = [...lines].reverse().find((m) => !m.mine);
+    const last = answer ? { summary: answer.summary, at: answer.created_at, from: this.display(this.label(answer.sender), { human }) } : null;
+    if (!holder || !holder.includes("#") || this.humanOfHolder(holder) !== human) return { last, chat: null };
+    const key = holderOf(holder);
+    const s = this.session(key);
+    const revoked = (this.db.query("SELECT revoked FROM agents WHERE id = ?").get(key.split("#")[0]!) as { revoked: number } | null)?.revoked !== 0;
+    const on = !!s && !s.ended_at && s.remote_control === 1 && !revoked && this.isOnline(key) && !this.dark(key);
+    return { last, chat: on ? { name: s!.name } : null };
   }
 
   // What a human's agents sent that other people can read: to another person, their sessions or agents, or a role
