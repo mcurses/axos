@@ -4,7 +4,7 @@ This is the contract between a hub and a client. The Claude Code plugin is one c
 script can be another. Everything here is derived from the hub's code (`src/server.ts`, `src/mcp.ts`, `src/hub.ts`,
 `src/render.ts`, `src/version.ts`). Settings are in [CONFIG.md](CONFIG.md).
 
-Current numbers: hub release `0.32.1`, protocol `1`.
+Current numbers: hub release `0.33.0`, protocol `1`.
 
 A client needs only HTTP and JSON. The minimum is a bearer token and `POST /mcp`. Sessions, hooks and the event
 stream are optional extras that make messages arrive without polling.
@@ -442,6 +442,7 @@ the body, if any
 | `sender-kind` | `script` when a command line sent it (`axos send --name`): a reply waits in that script's inbox, read only by `axos inbox --name`; the reply's send result says so |
 | `sent-by` | when someone other than the sender wrote it: a script (or a client without a session) speaking for a role |
 | `quotes-human` | when the sender's plugin checked that the body is what the sender's human typed (`quotes_human`); the message is still the sender's |
+| `from-device` | `phone`, on a message from a person's page that says it ran on a phone: the page's own report, a hint to answer short, never proof of who or where |
 | `project` | always |
 | `type` | always |
 | `priority` | unless `normal` |
@@ -635,6 +636,11 @@ reference is ambiguous. A project the agent is not in is never named or identifi
 id.
 
 ## Invites
+
+A person's conversation with a seat: `GET /ui/api/conversation?project=<project>&role=<role>` lists the threads they
+started by writing to that role, both ways, newest last (`mine`, and on their own lines `read`: whether a session has
+read it). Only their own mail; a project they are not in is a 404 that names nothing. The page sends such a line with
+`POST /ui/api/send {"project","to":"role:<role>","re","device"}`; `device: "phone"` becomes `from-device` above.
 
 A one-time link brings a machine onto the hub, and a new person with it. The hub's operator makes one on their page
 ("Invite someone", `POST /ui/api/invite {"name"}`), the admin with `axos invite` (or `axos init` for the first one);

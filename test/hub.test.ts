@@ -3910,3 +3910,51 @@ describe("who handles what (2026-11-25)", () => {
     expect(hub.liveEntriesOf("alice")[0]!.seat).toBe("nobody holds it");
   });
 });
+
+test("a person's conversation with a seat: their lines and the answers in those threads, nobody else's; the phone hint only from the page (2026-12-06)", () => {
+  hub.defineRole(SHOP, "desk", "answers the person");
+  const k = opened(DEV1, { client_session: "ffff6666-0000-4000-8000-000000000006", project: SHOP, name: "shop-desk" });
+  hub.claimRole(DEV1, SHOP, "desk", undefined, k);
+  const alice = { kind: "human" as const, name: "alice" };
+  const first = hub.send(alice, { project: SHOP, to: ["role:desk"], type: "request", summary: "how far is the build?", from_device: "phone" });
+  const row = hub.getMessage(first.id)!;
+  expect(row.from_device).toBe("phone");
+  expect(renderMessage(row)).toContain('from-device="phone"');
+  // A session cannot claim the hint: only the person's page sets it.
+  const agentLine = hub.send({ ...A, session: k }, { project: SHOP, to: ["human:alice"], type: "note", summary: "unrelated news", from_device: "phone" });
+  expect(hub.getMessage(agentLine.id)!.from_device).toBeNull();
+  expect(renderMessage(hub.getMessage(agentLine.id)!)).not.toContain("from-device");
+  const answer = hub.send({ ...A, session: k }, { project: SHOP, re: first.id, type: "answer", summary: "half done" });
+  const second = hub.send(alice, { project: SHOP, to: ["role:desk"], re: answer.id, type: "request", summary: "thanks, ping me when done" });
+  const talk = hub.conversation("alice", SHOP, "desk");
+  expect(talk.map((m) => [m.id, m.mine])).toEqual([[first.id, true], [answer.id, false], [second.id, true]]);
+  expect(talk[0]!.read).toBe(false);
+  hub.markShown([`role:${SHOP}/desk`], [first.id]);
+  expect(hub.conversation("alice", SHOP, "desk")[0]!.read).toBe(true);
+  // An outsider learns nothing, not even whether the role exists; another member sees only their own lines.
+  expect(refusal(() => hub.conversation("bob", SHOP, "desk"))).toBe("no role 'desk' in a project of yours");
+  hub.defineRole(GAME, "keeper", "keeps the game");
+  hub.send(alice, { project: GAME, to: ["role:keeper"], type: "note", summary: "alice's private line" });
+  expect(hub.conversation("bob", GAME, "keeper")).toEqual([]);
+  expect(hub.conversation("alice", GAME, "keeper").map((m) => m.summary)).toEqual(["alice's private line"]);
+});
+
+test("0.33.0 migration: a database without from_device gains it, its messages kept", () => {
+  const path = join(tmpdir(), `axos-device-${process.pid}-${Date.now()}.db`);
+  try {
+    let db = openDb(path);
+    const h = new Hub(db, { now: () => t });
+    h.addHuman("alice");
+    const p = h.addProject("alice/shop");
+    h.addHumanToProject("alice", p);
+    h.defineRole(p, "desk", "answers");
+    const id = h.send({ kind: "human", name: "alice" }, { project: p, to: ["role:desk"], type: "note", summary: "kept" }).id;
+    db.exec("ALTER TABLE messages DROP COLUMN from_device");
+    db.close();
+    db = openDb(path);
+    expect(db.query("SELECT summary, from_device FROM messages WHERE id = ?").get(id)).toEqual({ summary: "kept", from_device: null });
+    db.close();
+  } finally {
+    for (const suffix of ["", "-wal", "-shm"]) rmSync(path + suffix, { force: true });
+  }
+});

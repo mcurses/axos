@@ -98,6 +98,7 @@ export interface MessageRow {
   created_at: number;
   sent_by: string | null;
   quotes_human: string | null; // the human whose typed words the body holds (checked by the sender's plugin); the message stays the sender's
+  from_device?: string | null; // 'phone': the person's page ran on a phone (its own report: a hint for length, never proof)
   takers?: string | null; // 'one': fanned out by the project address; the first to answer or ack it done takes it
   scheduled_at?: number | null; // sent from a schedule: when it was scheduled
   taken_by?: string | null;
@@ -2618,6 +2619,7 @@ export class Hub {
     deliver_at?: number; // a scheduled send: held until then, then sent as a new message to the addresses as they resolve then
     scheduled_at?: number; // internal: the send that comes from a schedule
     check?: boolean; // only resolve the addresses: nothing is stored, delivered or recorded as a message
+    from_device?: string; // the person's page: 'phone' when it ran on one; ignored from anyone else
   }): { id: number; duplicate: boolean; delivered_to: string[]; waiting_for_role: string[]; not_sent: { to: string; reason: string }[]; unattended: string[] } {
     this.requireActorInProject(actor, input.project);
     if (input.deliver_at !== undefined && !input.check) return this.schedule(actor, input);
@@ -2828,10 +2830,11 @@ export class Hub {
     }
     const id = this.db.transaction(() => {
       const res = this.db.query(
-        `INSERT INTO messages (project, sender, sender_human, to_json, type, summary, body, thread, re, as_of, priority, dedupe_key, created_at, sent_by, quotes_human, takers, scheduled_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO messages (project, sender, sender_human, to_json, type, summary, body, thread, re, as_of, priority, dedupe_key, created_at, sent_by, quotes_human, takers, scheduled_at, from_device)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(input.project, sender, human, JSON.stringify(input.to?.filter((a) => !notSent.some((x) => x.to === a)) ?? [...recipients.keys()].map((r) => masked.get(r)?.was ?? r)), input.type, summary, body, thread, re ?? null,
-        input.as_of ?? null, priority, input.dedupe_key ?? null, this.now(), sentBy, quotes, oneTaker ? "one" : null, input.scheduled_at ?? null);
+        input.as_of ?? null, priority, input.dedupe_key ?? null, this.now(), sentBy, quotes, oneTaker ? "one" : null, input.scheduled_at ?? null,
+        actor.kind === "human" && input.from_device === "phone" ? "phone" : null);
       const mid = Number(res.lastInsertRowid);
       for (const [recipient, via] of recipients) {
         this.db.query("INSERT INTO deliveries (message_id, recipient, via) VALUES (?, ?, ?)").run(mid, recipient, via);
@@ -3350,6 +3353,27 @@ export class Hub {
       if (!rows.some((r) => (senders.includes(r.sender) && (roles.includes(r.sender) || scope.includes(r.project))) || viaRole(r.id))) throw none;
     }
     return rows;
+  }
+
+  // A person's conversation with one role (a seat): the threads they started by writing to it, both ways: their own
+  // lines and whatever reached them in those threads, newest last. Only their own mail; a project they are not in
+  // answers like a role that does not exist.
+  conversation(human: string, project: string, role: string, limit = 100): (MessageRow & { mine: boolean; read: boolean | null })[] {
+    if (!this.humanInProject(human, project)) throw new AxosError(`no role '${role}' in a project of yours`);
+    const me = `human:${human}`, box = `role:${project}/${role}`;
+    const rows = this.db.query(
+      `SELECT m.* FROM messages m
+        WHERE (m.sender = ? OR EXISTS (SELECT 1 FROM deliveries d WHERE d.message_id = m.id AND d.recipient = ?))
+          AND COALESCE(m.thread, m.id) IN (SELECT COALESCE(s.thread, s.id) FROM messages s JOIN deliveries sd ON sd.message_id = s.id
+                                            WHERE s.sender = ? AND sd.recipient = ?)
+        ORDER BY m.id DESC LIMIT ?`,
+    ).all(me, me, me, box, limit) as MessageRow[];
+    return rows.reverse().map((m) => {
+      const mine = m.sender === me;
+      // Their own line: has a session read it in the role's mailbox yet (null: it did not go to the role).
+      const d = mine ? this.db.query("SELECT shown_at, acked_at FROM deliveries WHERE message_id = ? AND recipient = ?").get(m.id, box) as { shown_at: number | null; acked_at: number | null } | null : null;
+      return { ...m, mine, read: d ? d.shown_at !== null || d.acked_at !== null : null };
+    });
   }
 
   // What a human's agents sent that other people can read: to another person, their sessions or agents, or a role

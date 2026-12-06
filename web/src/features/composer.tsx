@@ -1,7 +1,7 @@
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
-import { post, type State } from "@/lib/api";
+import { onPhone, post, type State } from "@/lib/api";
 import { ArrowUpRightIcon, SendIcon } from "lucide-react";
 import { useMemo, useState } from "react";
 import { toast } from "sonner";
@@ -26,7 +26,7 @@ export function Composer({ state, onSent }: { state: State; onSent: () => void }
     if (busy || !to.trim() || !summary.trim()) return;
     setBusy(true);
     try {
-      await post("send", { project, to, type, priority, summary, body });
+      await post("send", { project, to, type, priority, summary, body, device: onPhone() ? "phone" : undefined });
       toast.success("Message sent"); setSummary(""); setBody(""); onSent();
     } catch (e) { toast.error((e as Error).message); } finally { setBusy(false); }
   };

@@ -283,6 +283,15 @@ test("the human page: key login, the state document, answering an ask; the app s
   expect(state.human).toBe("alice");
   expect(state.asks.find((a) => a.id === ask.ask_id)).toMatchObject({ question: "Merge the hub branch?", options: ["merge", "wait"] });
   expect(state.projects.map((p) => p.id)).toContain("alice/shop");
+  // A seat's conversation: a line written on a phone carries the hint; the route shows the person's own threads only.
+  hub.defineRole(SHOP, "page-desk", "answers the page");
+  const pageSend = await fetch(`${base}/ui/api/send`, { method: "POST", body: JSON.stringify({ project: "alice/shop", to: "role:page-desk", type: "request", summary: "status?", device: "phone" }), headers: { cookie, "Content-Type": "application/json" } });
+  const line = (await pageSend.json() as { id: number }).id;
+  expect(hub.getMessage(line)!.from_device).toBe("phone");
+  const talk = await (await fetch(`${base}/ui/api/conversation?project=alice/shop&role=page-desk`, { headers: { cookie } })).json() as { messages: { id: number; mine: boolean; read: boolean; from_device: string }[] };
+  expect(talk.messages).toEqual([expect.objectContaining({ id: line, mine: true, read: false, from_device: "phone" })]);
+  const outside = await fetch(`${base}/ui/api/conversation?project=nobody/secret&role=desk`, { headers: { cookie } });
+  expect([outside.status, await outside.json()]).toEqual([404, { error: "no role 'desk' in a project of yours" }]);
   const answer = (body: unknown, headers: Record<string, string> = {}) =>
     fetch(`${base}/ui/api/answer`, { method: "POST", body: JSON.stringify(body), headers: { cookie, "Content-Type": "application/json", ...headers } });
   // Another site's page, or a form post, cannot answer.

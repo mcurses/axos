@@ -138,10 +138,28 @@ export async function handleUi(hub: Hub, req: Request, url: URL): Promise<Respon
   if (url.pathname.startsWith("/ui/api/")) {
     if (!human) return json({ error: "not logged in: open the page link with your key once (/ui?key=…, from axos human key)" }, 401);
     // A read-only login (a program's) reads the state, and never marks anything as shown; everything else is refused.
-    if (auth!.read_only && !(req.method === "GET" && url.pathname === "/ui/api/state")) return json({ error: "this login only reads" }, 403);
+    if (auth!.read_only && !(req.method === "GET" && ["/ui/api/state", "/ui/api/conversation"].includes(url.pathname))) return json({ error: "this login only reads" }, 403);
     // peek=1: a program reading for the person (a board that mirrors the inbox) marks nothing as shown or seen; only a
     // screen the person looks at does.
     if (req.method === "GET" && url.pathname === "/ui/api/state") return json(hub.display(JSON.stringify(state(hub, human, url.searchParams.get("peek") !== "1" && !auth!.read_only)), { human }));
+    // One seat's conversation with this person: their lines to the role and what reached them in those threads.
+    // Listed on a screen the person looks at is shown, as in the state above.
+    if (req.method === "GET" && url.pathname === "/ui/api/conversation") {
+      const ref = url.searchParams.get("project") ?? "", role = url.searchParams.get("role") ?? "";
+      const project = hub.projectId(ref, hub.projectsOfHuman(human));
+      if (!project) return json({ error: hub.display(`no role '${oneLine(role, 60)}' in a project of yours`, { human }) }, 404);
+      try {
+        const rows = hub.conversation(human, project, role);
+        if (url.searchParams.get("peek") !== "1" && !auth!.read_only) hub.markShown([`human:${human}`], rows.filter((m) => !m.mine).map((m) => m.id));
+        return json(hub.display(JSON.stringify({ project, role, messages: rows.map((m) => ({
+          id: m.id, mine: m.mine, read: m.read, from: m.mine ? human : hub.senderTitle(m.sender), type: m.type, created_at: m.created_at,
+          summary: m.summary, body: m.body, from_device: m.from_device ?? null,
+        })) }), { human }));
+      } catch (e) {
+        if (e instanceof AxosError) return json({ error: hub.display(e.message, { human }) }, 404);
+        throw e;
+      }
+    }
     if (req.method !== "POST") return json({ error: "not found" }, 404);
     // SameSite=Strict already keeps other sites out; JSON only and the Origin check are further locks.
     if (!sameOrigin(req)) return json({ error: "bad origin" }, 403);
@@ -233,6 +251,7 @@ export async function handleUi(hub: Hub, req: Request, url: URL): Promise<Respon
           to: str("to").split(",").map((s) => s.trim()).filter(Boolean),
           type: (str("type") || "note") as (typeof MESSAGE_TYPES)[number], summary: str("summary"), body: str("body"),
           re: b.re ? Number(b.re) : undefined, priority: str("priority") === "high" ? "high" : str("priority") === "low" ? "low" : "normal",
+          from_device: str("device") === "phone" ? "phone" : undefined, // the page's own report: a hint for length only
         });
         return json({ id: sent.id });
       }

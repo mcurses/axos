@@ -35,6 +35,12 @@ export interface WhoEntry {
 
 export interface State { human: string; me: Me; people: Person[]; invites: Invite[]; pending: Pending[]; push: { key: string | null; devices: { label: string; created_at: number; last_ok: number | null }[] }; now: number; types: string[]; asks: Ask[]; inbox: InboxMessage[]; sent: SentMessage[]; projects: Project[]; open_roles: OpenRole[]; who?: WhoEntry[] }
 
+// Whether this page runs on a phone: a coarse pointer and a small screen. Sent along with a message only as a hint for
+// how long an answer should be.
+export function onPhone(): boolean {
+  return typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches && Math.min(screen.width, screen.height) < 600;
+}
+
 export class NotLoggedIn extends Error {}
 
 export async function loadState(): Promise<State> {

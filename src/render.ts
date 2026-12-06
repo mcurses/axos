@@ -42,6 +42,7 @@ export function renderMessage(m: (MessageRow | InboxItem) & { receipts?: string 
     roles.length ? `sender-roles="${attr(roles.join(","))}"` : "",
     m.sent_by ? `sent-by="${attr(nameOf?.(m.sent_by) ?? m.sent_by)}"` : "",
     m.quotes_human ? `quotes-human="${attr(m.quotes_human)}"` : "",
+    m.from_device === "phone" && m.sender.startsWith("human:") ? `from-device="phone"` : "",
     `project="${attr(m.project)}"`,
     `type="${m.type}"`,
     m.priority !== "normal" ? `priority="${m.priority}"` : "",

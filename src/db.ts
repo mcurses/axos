@@ -133,6 +133,7 @@ CREATE TABLE IF NOT EXISTS messages (
   created_at    INTEGER NOT NULL,
   sent_by       TEXT,                          -- who wrote it when that is not the sender: a script speaking for a role
   quotes_human  TEXT,                          -- the human whose typed words the body holds, as the sender's plugin checked; the message stays the sender's
+  from_device   TEXT,                          -- 'phone': the person's page says it ran on a phone; a hint for the length of an answer, never proof of anything
   deliver_at    INTEGER,                       -- a scheduled send: held (no deliveries) until this time, then sent as a new message
   scheduled_json TEXT,                         -- the held send's actor and input
   scheduled_at  INTEGER,                       -- on a message sent from a schedule: when it was scheduled
@@ -360,6 +361,7 @@ function migrate(db: Database): void {
   if (sessions && !/\bkind\b/.test(sessions.sql)) db.exec("ALTER TABLE sessions ADD COLUMN kind TEXT NOT NULL DEFAULT 'session'");
   if (messages && !messages.sql.includes("sent_by")) db.exec("ALTER TABLE messages ADD COLUMN sent_by TEXT");
   if (messages && !messages.sql.includes("quotes_human")) db.exec("ALTER TABLE messages ADD COLUMN quotes_human TEXT");
+  if (messages && !messages.sql.includes("from_device")) db.exec("ALTER TABLE messages ADD COLUMN from_device TEXT");
   if (messages && !/\btakers\b/.test(messages.sql)) db.exec("ALTER TABLE messages ADD COLUMN takers TEXT; ALTER TABLE messages ADD COLUMN taken_by TEXT; ALTER TABLE messages ADD COLUMN taken_at INTEGER");
   if (sessions && !/\bwakes\b/.test(sessions.sql)) db.exec("ALTER TABLE sessions ADD COLUMN wakes INTEGER");
   const subscriptions = db.query("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'subscriptions'").get() as { sql: string } | null;
