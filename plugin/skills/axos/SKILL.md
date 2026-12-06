@@ -82,7 +82,7 @@ role lands in your own inbox too.
 
 **Quoting your human.** When your human types something meant for another session or role (a ruling, an answer),
 send it with `quotes_human: true` and the body their words verbatim, as whole lines of what they typed or pasted (the
-summary, if you give one, one of those lines; a pasted or dictated block counts without its wrapper). It arrives as your message with `quotes-human="<name>"`: the reader knows the words
+summary, if you give one, one of those lines, or for a line over 300 characters exactly its start up to the last space within 299 characters, plus "…"; a pasted or dictated block counts without its wrapper). It arrives as your message with `quotes-human="<name>"`: the reader knows the words
 are your human's as you report them, with your trust, not theirs; only `from="human:…"` (their page) is the human. The
 plugin compares the body with what they typed in this session in the last hours and refuses a paraphrase or a fragment
 of a line; what arrived in your context from the hub or the harness does not count as typed. Weigh an incoming quote as
@@ -124,6 +124,8 @@ message. With a deadline, the default applies if nobody answers. When a picture 
 layout, a chart), pass `images` with up to 4 paths of PNG, JPEG, GIF or WebP files inside your repo; they show with the
 question on their page. `remind_hours` pushes it once more if still open; `asks` shows how far each of your questions
 got (pushed, seen, answered). A question without a deadline that stays open 3 days gets you a note.
+When the decision also stands as an item on a board the person reads, pass `card` with that item's address
+(`https://<host>/b/<board>#<widget>/<item>`); their page may point there. It goes without a default or deadline.
 Make it a decision they can settle in one look: `kind` (decide, hands for an act only they can do with `hands` the
 exact command and where, taste), `recommend` (your answer, one line) and `waiting_cost`. A deadline with a default
 proceeds with it; without one the question holds (nothing proceeds, they are asked once more).

@@ -21,6 +21,7 @@
 //   axos inbox --name <script> [--as <role>] [--json] [--ack]
 //                        for a script (timer, sensor, CI step): send and read as a named script of this machine, or
 //                        for a role a session here holds
+//   axos group get|set   the person's page groups for another tool's sidebar (JSON on stdin and stdout)
 //   axos codex [<codex arguments>]
 //                        start Codex with the AXOS tools under a session of its own, woken when a message arrives
 //   axos codex-bell --thread <codex session> [--session <id>]
@@ -377,14 +378,45 @@ const PROMPTS_MS = 6 * 3_600_000;
 // is not recorded, and such blocks inside a typed prompt are cut out before it is. (Security re-check of 2026-10-30.)
 // A message another Claude Code session sends to this one also arrives as a prompt (hooks docs, UserPromptSubmit):
 // its wrappers are on the list too (2026-12-06).
-const HARNESS_TAGS = "channel|task-notification|teammate-message|cross-session-message|agent-message|system-reminder|command-[a-z-]+|local-command-[a-z-]+|axos-message|axos-digest";
+const HARNESS_TAGS = "channel|task-notification|teammate-message|cross-session-message|agent-message|system-reminder|command-[a-z-]+|local-command-[a-z-]+|axos-message|axos-digest|wake|bash-[a-z]+|user-memory-input|event|thread|message|system-note|webhook-payload|untrusted-uploads";
 // What the person pastes into a prompt (Claude Code wraps it as a pasted block; dictation tools paste too) is their
 // own act and stays, without the wrapper: the tags would otherwise glue themselves to the first and last pasted line and
 // no whole-line quote of them could match (fabric session, 2026-11-01).
+// Also not typed: a prompt that is one whole element of a hyphenated, harness-style tag the list does not know yet
+// (Claude Code adds new ones), and the harness's bracketed notices. When in doubt, not typed (security read 2026-12-06).
+// A short "@name" or "[tag]" may stand before a wrapper (Claude Code's own wake-up shape): it is not typed text either.
+const PREFIX = String.raw`(?:[@[][^\n<]{0,80})?`;
+const HARNESS_NOTICE = new RegExp(String.raw`^\s*${PREFIX}\s*\[(SYSTEM NOTIFICATION|Subagent hand-back)\b`);
+// A prompt the session scheduled for itself (a /loop tick) is the session's own text.
+const LOOP_TICK = /^\s*# \/loop tick\b/;
+const ELEMENT = /<([a-z]+(?:-[a-z]+)*)\b[^>]*>[\s\S]*?<\/\1>/g;
+const SHORT_TOKEN = /(^|\s)(@\S{1,40}|\[[^\]\n]{0,40}\])(?=\s|$)/g;
 export function cleanPrompt(text: string): string {
-  if (new RegExp(`^\\s*<(${HARNESS_TAGS})\\b`).test(text)) return "";
-  return text.replace(new RegExp(`<(${HARNESS_TAGS})\\b[^>]*>[\\s\\S]*?</\\1>`, "g"), "").replace(new RegExp(`<(${HARNESS_TAGS})\\b[^>]*/?>`, "g"), "")
-    .replace(/<\/?pasted_content\b[^>]*>/g, "\n");
+  if (new RegExp(String.raw`^\s*${PREFIX}\s*<(${HARNESS_TAGS})\b`).test(text) || HARNESS_NOTICE.test(text) || LOOP_TICK.test(text)) return "";
+  let out = text.replace(new RegExp(`<(${HARNESS_TAGS})\\b[^>]*>[\\s\\S]*?</\\1>`, "g"), "").replace(new RegExp(`<(${HARNESS_TAGS})\\b[^>]*/>`, "g"), "");
+  // An opening listed tag left without its close runs to the end; a stray close means a nested block: not typed.
+  if (new RegExp(`</(${HARNESS_TAGS})\\s*>`).test(out)) return "";
+  const open = new RegExp(`<(${HARNESS_TAGS})\\b[^>]*>`).exec(out);
+  if (open) out = out.slice(0, open.index);
+  out = out.replace(/<\/?pasted_content\b[^>]*>/g, "\n");
+  // What is left only elements (of any tag, listed or not), whitespace and short tokens: injected, not typed.
+  if (!/[\p{L}\p{N}]/u.test(out.replace(ELEMENT, " ").replace(SHORT_TOKEN, " "))) return "";
+  return out;
+}
+// Prompts the session scheduled for itself (CronCreate, ScheduleWakeup), squeezed, kept by the tool hook: when one fires
+// it arrives as a prompt and must not count as typed (security re-read 2026-12-06, finding 2).
+function scheduledFile(sessionId: string): string {
+  return join(promptsDir(), `${encodeURIComponent(sessionId)}.scheduled.json`);
+}
+export function rememberScheduled(sessionId: string, prompt: string, now = Date.now()): void {
+  const text = prompt.replace(/\s+/g, " ").trim();
+  if (!text) return;
+  const kept = [...(readJson<{ t: number; text: string }[]>(scheduledFile(sessionId)) ?? []).filter((x) => now - x.t < 30 * 86_400_000 && x.text !== text), { t: now, text }].slice(-50);
+  writeFileSync(scheduledFile(sessionId), JSON.stringify(kept), { mode: 0o600 });
+}
+function scheduled(sessionId: string, prompt: string): boolean {
+  const text = prompt.replace(/\s+/g, " ").trim();
+  return (readJson<{ t: number; text: string }[]>(scheduledFile(sessionId)) ?? []).some((x) => typeof x.text === "string" && x.text && (text === x.text || text.endsWith(x.text)));
 }
 function promptsDir(): string {
   const dir = join(dirname(CONFIG_PATH), "prompts");
@@ -402,13 +434,18 @@ export function readPrompts(sessionId: string, now = Date.now()): { t: number; t
     try {
       const p = JSON.parse(l) as { t: number; text: string };
       // A line dated in the future would never expire: it is not one the hook wrote.
-      return typeof p.t === "number" && p.t >= since && p.t <= now + 60_000 && typeof p.text === "string" ? [p] : [];
+      if (!(typeof p.t === "number" && p.t >= since && p.t <= now + 60_000 && typeof p.text === "string")) return [];
+      // Cleaned again on reading: a line written by an older plugin, before a wrapper was on the list, counts by
+      // today's list (security read 2026-12-06).
+      const text = cleanPrompt(p.text);
+      return text.trim() ? [{ t: p.t, text }] : [];
     } catch { return []; }
   });
 }
-export function recordPrompt(sessionId: string, raw: string, now = Date.now()): void {
+// Records a prompt the person typed; says whether it was one (false: injected by the harness, nothing kept).
+export function recordPrompt(sessionId: string, raw: string, now = Date.now()): boolean {
   const text = cleanPrompt(raw);
-  if (!text.trim()) return;
+  if (!text.trim() || scheduled(sessionId, raw)) return false;
   const kept = [...readPrompts(sessionId, now), { t: now, text }].slice(-PROMPTS_KEEP);
   writeFileSync(promptsFile(sessionId), `${kept.map((p) => JSON.stringify(p)).join("\n")}\n`, { mode: 0o600 });
   // Other sessions' files older than a day hold nothing the check may use: drop them.
@@ -416,22 +453,35 @@ export function recordPrompt(sessionId: string, raw: string, now = Date.now()): 
     const path = join(promptsDir(), f);
     try { if (now - statSync(path).mtimeMs > PROMPTS_MS) unlinkSync(path); } catch { /* gone already */ }
   }
+  return true;
 }
 const squeeze = (s: string) => s.replace(/\s+/g, " ").trim();
 const lines = (s: string) => s.split("\n").map(squeeze).filter(Boolean);
 // The body is a run of whole lines of one prompt the human typed in this session (whitespace aside; no fragment of a
-// line, nothing stitched from two prompts), and the summary, when given, is one of the body's own lines.
+// line, nothing stitched from two prompts), and the summary, when given, is one of the body's own lines. A line longer
+// than a summary may be (300 characters) is summarised by quoteCut, so a long dictated line can still be quoted
+// (2026-12-06). The summary must already be in squeezed form, since it is sent as given.
+// The cut is fixed, not chosen by the session: the line's longest start that fits the 300-character cap, cut at the last
+// space, plus "…". A session cannot end the summary on a clause of its choosing (security read, 2026-12-06).
+export function quoteCut(line: string): string {
+  return line.slice(0, line.lastIndexOf(" ", 299)) + "…";
+}
+
+function cutStart(want: string[], summary: string): boolean {
+  return want.some((l) => l.length > 300 && l.lastIndexOf(" ", 299) > 0 && quoteCut(l) === summary);
+}
+
 export function quotesHuman(prompts: string[], body: string, summary?: string): boolean {
   const want = lines(body);
   if (!want.length) return false;
-  if (summary !== undefined && !want.includes(squeeze(summary))) return false;
+  if (summary !== undefined && (summary !== squeeze(summary) || (!want.includes(summary) && !cutStart(want, summary)))) return false;
   return prompts.some((p) => {
     const have = lines(p);
     return have.some((_, i) => want.every((l, k) => have[i + k] === l));
   });
 }
 const NOT_HUMAN_WORDS = "Not sent: quotes_human means the body is what your human typed to this session, as whole lines of one of their recent " +
-  "prompts (pasted or dictated text counts, without its wrapper), and the summary (if given) one of the body's lines. Quote them exactly, or send in your own words without quotes_human.";
+  "prompts (pasted or dictated text counts, without its wrapper), and the summary (if given) one of the body's lines, or for a line over 300 characters exactly its start up to the last space within 299 characters, plus \"…\". Quote them exactly, or send in your own words without quotes_human.";
 
 // Whether the Claude Code process this hook runs under was started without the AXOS channel, so an idle session is
 // not woken by a message. null: no Claude Code process found among the ancestors (another client, or ps failed).
@@ -505,15 +555,23 @@ function wakeupOffText(): string {
 
 async function hook(kind: string): Promise<void> {
   const input = (await Bun.stdin.json().catch(() => ({}))) as { session_id?: string; cwd?: string; stop_hook_active?: boolean; session_title?: string; prompt?: string;
-    error?: string; error_details?: string; last_assistant_message?: string; agent_id?: string };
+    error?: string; error_details?: string; last_assistant_message?: string; agent_id?: string; tool_name?: string; tool_input?: { prompt?: unknown } };
   // A subagent's tool calls fire the same hooks (with agent_id): mail picked up there would land in the subagent's
   // context, not its session's conversation, so the session's own next step collects it (2026-11-30).
+  if (kind === "tool" && input.session_id && (input.tool_name === "CronCreate" || input.tool_name === "ScheduleWakeup") && typeof input.tool_input?.prompt === "string") {
+    try { rememberScheduled(input.session_id, input.tool_input.prompt); } catch { /* best effort */ }
+  }
   if (input.agent_id && kind === "tool") return;
   const id = identity(input.session_id, input.cwd, input.session_title);
   // Only a person's prompts are recorded: a headless run (the owner tick, scripts) sets AXOS_NO_PROMPT_LOG.
-  if (kind === "prompt" && id && !id.quiet && id.project && typeof input.prompt === "string" && !process.env.AXOS_NO_PROMPT_LOG) {
+  // Whether the person typed this prompt: only then does the hub hear "prompt" (their main seat follows the session
+  // they type into). A peer's wake-up, a subagent's report or a launch-line prompt moves no seat (security read
+  // 2026-12-06, finding 1).
+  let typed = false;
+  // A subagent's prompt is written by its parent model, never by the person.
+  if (kind === "prompt" && !input.agent_id && id && !id.quiet && id.project && typeof input.prompt === "string" && !process.env.AXOS_NO_PROMPT_LOG) {
     const args = claudeArgs();
-    if (!headless(args) && !launchPrompt(args, input.prompt)) recordPrompt(id.sessionId, input.prompt);
+    if (!headless(args) && !launchPrompt(args, input.prompt)) typed = recordPrompt(id.sessionId, input.prompt);
   }
   // A checkout connected on another machine of this person's (by its git remote): connected here too, said once.
   let adopted = "";
@@ -558,7 +616,7 @@ async function hook(kind: string): Promise<void> {
     // Whether the host's remote-control connection is on (Claude Code sets this variable for hooks while it is): on or
     // off goes to the hub, never the connection's id, so the person's page can point them to the host's own chat.
     const remote = !!process.env.CLAUDE_CODE_BRIDGE_SESSION_ID;
-    const r = await hookCall(id, kind === "end" ? "end" : kind === "start" ? "start" : "check", kind === "stop", kind === "prompt" ? { prompt: true, remote } : { remote });
+    const r = await hookCall(id, kind === "end" ? "end" : kind === "start" ? "start" : "check", kind === "stop", typed ? { prompt: true, remote } : { remote });
     // A refused token is not an outage: say it at session start, where a person can act on it.
     if (r.error === "token") context = kind === "start" ? `The AXOS hub (${id.c.url}) refused this machine's token: it was revoked or is wrong. AXOS is off here until your user asks the person who runs the hub for a new invite link and runs axos join --force <link>.` : "";
     else context = r.context ?? "";
@@ -1558,6 +1616,58 @@ async function mePost(c: Config, t: string, body: Record<string, unknown>): Prom
   return r.said ?? [];
 }
 
+// ---------------------------------------------------------------- the person's page groups, for another tool's sidebar
+
+// `axos group get` and `axos group set`: JSON on stdin, JSON on stdout, no arguments; an error is one line on stderr and
+// a non-zero exit. A folder is resolved here as the hooks resolve it (its rule, a trusted .axos.json, else its git
+// remotes); the hub matches it among the person's own projects only.
+function folderRef(c: Config, folder: unknown): { ref: string | null; remotes: string[] } {
+  if (typeof folder !== "string" || !folder.startsWith("/")) throw new Error("a folder is an absolute path");
+  const dir = resolve(folder);
+  const p = projectOf(c, dir);
+  return { ref: p.project, remotes: p.project ? [] : (gitRemotes(dir)?.remotes.map((r) => r.key) ?? []) };
+}
+
+async function meJson(c: Config, t: string, body: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const res = await fetch(`${c.url.replace(/\/$/, "")}/api/me`, {
+    method: "POST", headers: { Authorization: `Bearer ${t}`, "Content-Type": "application/json" }, body: JSON.stringify(body), signal: AbortSignal.timeout(15_000),
+  }).catch(() => { throw new Error(unreachable(c.url).split(". ")[0]!); });
+  if (res.status === 401) throw new Error(TOKEN_REFUSED);
+  const r = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+  if (!r || typeof r.error === "string") throw new Error(typeof r?.error === "string" ? r.error : `the hub answered ${res.status} (older than 0.35.0?)`);
+  return r;
+}
+
+export async function groupCmd(args: string[], input: string): Promise<string> {
+  const [sub] = args;
+  if (args.length !== 1 || (sub !== "get" && sub !== "set")) throw new Error("usage: axos group get|set, with JSON on stdin");
+  let b: Record<string, unknown>;
+  try { b = JSON.parse(input) as Record<string, unknown>; } catch { throw new Error("stdin is not JSON"); }
+  if (!b || typeof b !== "object" || Array.isArray(b)) throw new Error("stdin must be a JSON object");
+  const { c, t } = setUp();
+  if (sub === "get") {
+    if (!Array.isArray(b.folders)) throw new Error('get reads {"folders": ["/abs/folder", ...]}');
+    const paths = b.folders.filter((f): f is string => typeof f === "string");
+    const local = paths.map((f) => { try { return folderRef(c, f); } catch { return null; } });
+    const r = await meJson(c, t, { op: "group-get", folders: local.map((x) => x ?? {}) });
+    const got = Array.isArray(r.folders) ? r.folders : [];
+    const folders: Record<string, unknown> = {};
+    paths.forEach((f, i) => { if (local[i] && i < got.length) folders[f] = got[i] ?? null; });
+    return JSON.stringify({ folders, groups: Array.isArray(r.groups) ? r.groups : [] });
+  }
+  if (b.rename !== undefined) {
+    const rn = b.rename as { id?: unknown; name?: unknown } | null;
+    if (!rn || typeof rn.id !== "string" || typeof rn.name !== "string") throw new Error('rename is {"id", "name"}');
+    return JSON.stringify({ group: (await meJson(c, t, { op: "group-set", rename: { id: rn.id, name: rn.name } })).group ?? null });
+  }
+  if (!("group" in b)) throw new Error('set reads {"folder", "group": {"id"} | {"name"} | null} or {"rename": {"id", "name"}}');
+  const g = b.group as { id?: unknown; name?: unknown } | null;
+  if (g !== null && (typeof g !== "object" || (typeof g.id !== "string" && typeof g.name !== "string"))) throw new Error('group is {"id"}, {"name"} or null');
+  const group = g === null ? null : typeof g.id === "string" ? { id: g.id } : { name: g.name };
+  const r = await meJson(c, t, { op: "group-set", folder: folderRef(c, b.folder), group });
+  return JSON.stringify({ group: r.group ?? null });
+}
+
 export function setUp(): { c: Config; t: string } {
   const c = config();
   const t = c && token(c);
@@ -1877,6 +1987,11 @@ const HELP: Record<string, string> = {
   undelivered: `axos undelivered [--since <ISO date, e.g. 2026-11-07T09:30:00+01:00>] [--json]
   The operator's: every message that reached no reader (not shown within an hour and not handled, or expired unread),
   with its cause; who sent it, to whom, when (--json has the send times). Never what it said. At most the last 30 days.`,
+  group: `axos group get | axos group set   (JSON on stdin, JSON on stdout)
+  For another tool's sidebar: the person's page groups. get reads {"folders": ["/abs/folder", ...]} and prints each
+  folder's project and group (null: no project of yours), plus all your groups. set reads one change:
+  {"folder", "group": {"id"}}, {"folder", "group": {"name"}} (makes the group if none has that name),
+  {"folder", "group": null} or {"rename": {"id", "name"}}, and prints {"group"}. Errors: one line on stderr, exit 1.`,
   watch: `axos watch --role <owner>/<project>/<role> [--role …] [--project <project>] [--grace <minutes>] [--when <states>]
   Waits until a role of yours has mail that nobody will read unless a session is started for it: the role is vacant,
   or its holder is away, out of its limit or cannot be woken; the oldest such message older than the grace (default 2
@@ -1960,6 +2075,11 @@ else if (cmd === "undelivered") await undeliveredCmd(process.argv.slice(3)).catc
 else if (cmd === "project" || cmd === "machine" || cmd === "person" || cmd === "login-link") {
   const f = cmd === "project" ? projectCmd : cmd === "machine" ? machineCmd : cmd === "person" ? personCmd : loginLink;
   await f(process.argv.slice(3)).catch((e: Error) => { console.error(e.message); process.exit(1); });
+}
+else if (cmd === "group") {
+  try {
+    console.log(await groupCmd(process.argv.slice(3), await new Response(Bun.stdin.stream()).text()));
+  } catch (e) { console.error((e as Error).message.split("\n")[0]); process.exit(1); }
 }
 else if (cmd === "admin") {
   try { process.exit(admin(process.argv.slice(3))); } catch (e) { console.error((e as Error).message); process.exit(1); }

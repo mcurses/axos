@@ -4,7 +4,7 @@ This is the contract between a hub and a client. The Claude Code plugin is one c
 script can be another. Everything here is derived from the hub's code (`src/server.ts`, `src/mcp.ts`, `src/hub.ts`,
 `src/render.ts`, `src/version.ts`). Settings are in [CONFIG.md](CONFIG.md).
 
-Current numbers: hub release `0.34.1`, protocol `1`.
+Current numbers: hub release `0.36.0`, protocol `1`.
 
 A client needs only HTTP and JSON. The minimum is a bearer token and `POST /mcp`. Sessions, hooks and the event
 stream are optional extras that make messages arrive without polling.
@@ -171,7 +171,7 @@ Common arguments:
 | `lease` | `resource*`, `mode`, `ttl_s`, `note`, `wait`, `project`, `as` | Granted, renewed, queued with a position, or refused. |
 | `release_lease` | `resource*`, `project`, `as` | Releases the lease or leaves the queue. |
 | `leases` | `project` | Live leases and waiters. |
-| `ask_human` | `human*`, `question*`, `options`, `default_answer`, `deadline_minutes`, `remind_hours` (0.25-168), `images`, `kind` (decide\|hands\|taste), `recommend`, `waiting_cost`, `hands`, `project`, `as` | `Asked <human> (ask <id>)`. The answer arrives later as a message. |
+| `ask_human` | `human*`, `question*`, `options`, `default_answer`, `deadline_minutes`, `remind_hours` (0.25-168), `images`, `kind` (decide\|hands\|taste), `recommend`, `waiting_cost`, `hands`, `card`, `project`, `as` | `Asked <human> (ask <id>)`. The answer arrives later as a message. |
 | `asks` | `project` | The caller's questions to humans (its session's and its roles'), open ones first: asked, pushed to the phone, seen on the page, reminded, stale, answered, defaulted or withdrawn. |
 | `withdraw_ask` | `ask_id*`, `reason*` | The asker (its session, agent or a role it holds in that project) settles its own open question without an answer, because it was decided elsewhere: the question leaves the human's page and phone (the notification is replaced by "Settled elsewhere"), the reminder and deadline stop, `asks` shows "withdrawn: <reason>". An answered or withdrawn ask is refused. |
 | `presence` | `project` | Live sessions and session-less agents (a machine in the project only through its person once it has had a session there): online or idle, last seen, unread, roles. |
@@ -311,6 +311,13 @@ spoke as one, else the session or agent). The body is the human's text verbatim.
   message's body ends with `Images on the page: <name> (<size>), …`. Only the asked human's page serves them, for 30
   days. The Claude Code plugin takes file paths here instead: it uploads files inside the session's checkout (after
   resolving symlinks) and refuses any other path with `Not asked: <path> is outside this checkout (<root>)`.
+
+- `card` (0.35.0): where the person can also answer, an item on a board: exactly
+  `https://<host>/b/<board>#<widget>/<item>` (board, widget and item of letters, digits, `.`, `_`, `-`; no user, no port
+  but the default, no query). Anything else is refused with that form; so is `card` together with `default_answer` or
+  `deadline_minutes`. It is stored with the ask and shown only to the asked person's page: when its origin is one of
+  their board views, the page shows the question with "answer on the card" and "answer here instead", and does not
+  count it as open there. Otherwise the ask shows as usual. The phone push is unchanged. The asker is never told which.
 
 `POST /api/attach?name=<file name>` takes the raw bytes. Accepted are PNG, JPEG, GIF and WebP, recognized by their
 first bytes, up to 5 MB (`413` above that); anything else is `400 {"error": "only PNG, JPEG, GIF and WebP images can be
@@ -842,6 +849,52 @@ their machines are revoked and their logins, devices and open invites go, and th
 again. A pair project of theirs that never carried a message goes with them; one that did stays with the other
 person. History (messages, events) is kept. Refused for the operator and for the owner of a project that is not a
 pair.
+
+## Page groups
+
+A group orders the person's page and sidebar; no hub logic reads it. A group is `{"id","name","members"}`: an id made
+once (`grp_…`), a name of at most 60 characters on one line, and some of the person's own projects in order; a project is
+in at most one of the person's groups. `/ui/api/state` lists them as `groups`, in order, members by name. Only the person
+changes them, on the page: `POST /ui/api/group/new {"name"}` (answers `{"id","name"}`), `group/rename {"id","name"}`,
+`group/delete {"id"}` (its projects stay, outside any group), `group/order {"ids"}` and
+`group/place {"project","group","index"}` (`group` null takes the project out of its group). A group or project of
+someone else's is refused without naming it. A project the person leaves drops out of their group.
+
+Another tool's sidebar reads and writes them from the person's machine: `axos group get` and `axos group set`, JSON on
+stdin and on stdout, no arguments, an error as one line on stderr with exit 1. `get` reads `{"folders": ["/abs", …]}`
+and prints `{"folders": {"/abs": {"project","group"} | null}, "groups": [{"id","name"}]}`: each folder is resolved as the
+hooks resolve it (its rule, a trusted `.axos.json`, else its git remotes), null when it belongs to no project of the
+person's, left out only when it cannot be resolved (not an absolute path). `set` reads one change, `{"folder","group":
+{"id"}}`, `{"folder","group":{"name"}}` (the group of that name, made if there is none), `{"folder","group":null}` or
+`{"rename":{"id","name"}}`, and prints `{"group": {"id","name"} | null}`. They call `POST /api/me` with
+`{"op":"group-get","folders":[{"ref","remotes"}]}` (answers `folders` in the same order) and `{"op":"group-set",
+"folder":{"ref","remotes"},"group"}` or `{"op":"group-set","rename":{"id","name"}}`, acting as the machine's person on
+their own groups and projects only.
+
+## Board views on the page
+
+A person may put up to four views of another tool on their own page: `{"id","address","group"}`, an https address on an
+origin the hub's operator allowed (`AXOS_FRAME_ORIGINS`), at the top of the page (`group` null) or under one of their
+groups. The hub's own host (any port) is refused; a sibling host on the same site is allowed, and a request another page fires never marks anything shown (only a same-origin fetch from the page does). A view is made only by the page itself,
+`POST /ui/api/slot/add {"address","group"}` (same origin, never from a link); `slot/move {"id","group"}` and
+`slot/remove {"id"}` change it. `/ui/api/state` lists them as `slots`, each with its `origin` and `framed` (false once
+the operator withdrew the origin).
+
+A view follows its group (0.36.0) when its address holds `{projects}` in the path, query or fragment (the fragment
+never reaches the other site's server): each time the page reads its state, the hub writes there the group's projects
+as `owner/project`, comma-separated, in the group's order, only projects the person is in. Who fills the group decides
+which names reach the other site: the person on the page, or any of their sessions through `axos group set`. The other tool never learns the group's name or id. Such a view must be under a
+group: added at the top of the page or moved there it is refused, and deleting the group deletes it. `slots` then
+carries `template` (the address as typed) beside `address` (the composed one); a fixed view has `template: null`.
+The page's CSP names exactly the person's framed origins in `frame-src`
+(`'none'` without any), and the page is served `Cache-Control: private, no-store`, `Vary: Cookie`.
+
+The view runs in a sandboxed frame (`allow-scripts allow-same-origin allow-forms allow-popups
+allow-popups-to-escape-sandbox`, no referrer, no permissions). It may post one message to the page's exact origin:
+`{"type":"waiting","count":<integer>,"height":<integer>}`. The page accepts it only from that frame and its origin, at
+most ten a second, clamps `count` to 0–999 and `height` to 80–1200 px, and drops other keys. `count: 0` folds the view;
+when every view reports 0 the section hides. The count stays in the page: it never reaches the hub, a push or the badge.
+Slots stay out of health, metrics and other people's views.
 
 ## Answer links
 

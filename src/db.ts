@@ -3,7 +3,7 @@ import { randomBytes } from "node:crypto";
 
 const ID_ALPHABET = "0123456789abcdefghjkmnpqrstvwxyz"; // Crockford base32, lowercase
 
-export function newId(prefix: "prj" | "agt"): string {
+export function newId(prefix: "prj" | "agt" | "grp"): string {
   return `${prefix}_${[...randomBytes(10)].map((b) => ID_ALPHABET[b & 31]).join("")}`;
 }
 
@@ -202,6 +202,7 @@ CREATE TABLE IF NOT EXISTS asks (
   reminded_at   INTEGER,
   stale_at      INTEGER,                       -- no deadline and no answer for days: the asker was told
   action_json   TEXT,                          -- what the hub does on a yes: {"kind":"takeover",project,role,from,to}
+  card          TEXT,                          -- where else it can be answered (0.35.0): https://<host>/b/<board>#<widget>/<item>
   decision_json TEXT                           -- the ask as a decision record: {kind, recommend, waiting_cost, hands}
 );
 CREATE TABLE IF NOT EXISTS attachments (     -- images shown with a question on the human's page; kept 30 days
@@ -294,6 +295,32 @@ CREATE TABLE IF NOT EXISTS remotes (     -- a git remote a person connected to a
   PRIMARY KEY (human, remote)
 );
 
+-- The person's own page layout (0.35.0). A group orders their page and sidebar; no hub logic reads it: only the page
+-- and the group commands do. Members are project ids of the person's own projects; a project is in at most one group.
+CREATE TABLE IF NOT EXISTS page_groups (
+  id         TEXT PRIMARY KEY,                -- 'grp_' + 10 characters; made once, never changes (a rename changes the name)
+  human      TEXT NOT NULL REFERENCES humans(name) ON DELETE CASCADE,
+  name       TEXT NOT NULL,
+  position   INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS page_group_members (
+  grp        TEXT NOT NULL REFERENCES page_groups(id) ON DELETE CASCADE,
+  human      TEXT NOT NULL,
+  project    TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  position   INTEGER NOT NULL,
+  PRIMARY KEY (human, project)
+);
+CREATE INDEX IF NOT EXISTS page_group_members_grp ON page_group_members(grp, position);
+-- Board views on the person's page (0.35.0): at most four per person, each an https address on an origin the operator
+-- allowed (AXOS_FRAME_ORIGINS), at the top of the page (grp null) or under one of their groups. Only the page reads them.
+CREATE TABLE IF NOT EXISTS page_slots (
+  id         INTEGER PRIMARY KEY,
+  human      TEXT NOT NULL REFERENCES humans(name) ON DELETE CASCADE,
+  address    TEXT NOT NULL,
+  grp        TEXT REFERENCES page_groups(id) ON DELETE SET NULL,
+  created_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS kv (
   k             TEXT PRIMARY KEY,
   v             TEXT NOT NULL
@@ -385,6 +412,7 @@ function migrate(db: Database): void {
   column("login_links", "read_only", "INTEGER NOT NULL DEFAULT 0");
   column("asks", "action_json", "TEXT");
   column("asks", "decision_json", "TEXT");
+  column("asks", "card", "TEXT"); // 0.35.0: where else it can be answered, https://<host>/b/<board>#<widget>/<item>
   column("roles", "open", "INTEGER DEFAULT 0");
   column("sessions", "tree", "TEXT");
   for (const col of ["dark_since", "dark_until", "dark_told", "remote_control"]) column("sessions", col, "INTEGER");

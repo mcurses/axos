@@ -4,6 +4,7 @@ export interface Ask {
   id: number; message_id: number; from: string; project: string; question: string; options: string[];
   default_answer: string | null; deadline: number | null; created_at: number | null; images: { id: number; name: string }[];
   decision?: { kind?: "decide" | "hands" | "taste"; recommend?: string; waiting_cost?: string; hands?: string; suggested_by?: string };
+  card?: string | null; // where it can be answered too: an item on a board (https://<host>/b/<board>#<widget>/<item>)
 }
 export interface InboxMessage {
   id: number; from: string; sender_human: string | null; project: string; type: string; priority: string;
@@ -34,7 +35,12 @@ export interface WhoEntry {
   passed?: { week: number; last: { id: number; at: number; from: string; summary: string; state: string } | null };
 }
 
-export interface State { human: string; me: Me; people: Person[]; invites: Invite[]; pending: Pending[]; push: { key: string | null; devices: { label: string; created_at: number; last_ok: number | null }[] }; now: number; types: string[]; asks: Ask[]; inbox: InboxMessage[]; sent: SentMessage[]; projects: Project[]; open_roles: OpenRole[]; who?: WhoEntry[] }
+// A page group of the person's own: a name over some of their projects (by name, in order). It only orders this page.
+export interface Group { id: string; name: string; members: string[] }
+// A board view of the person's own: another tool's page framed on theirs. framed: its origin is still allowed.
+export interface Slot { id: number; address: string; template: string | null; origin: string; group: string | null; framed: boolean }
+
+export interface State { human: string; me: Me; people: Person[]; invites: Invite[]; pending: Pending[]; push: { key: string | null; devices: { label: string; created_at: number; last_ok: number | null }[] }; now: number; types: string[]; asks: Ask[]; inbox: InboxMessage[]; sent: SentMessage[]; projects: Project[]; open_roles: OpenRole[]; who?: WhoEntry[]; groups?: Group[]; slots?: Slot[] }
 
 // Whether this page runs on a phone: a coarse pointer and a small screen. Sent along with a message only as a hint for
 // how long an answer should be.
@@ -51,7 +57,7 @@ export async function loadState(): Promise<State> {
   return res.json();
 }
 
-export async function post(action: "answer" | "ack" | "send" | "push/subscribe" | "push/unsubscribe" | "invite" | "invite/withdraw" | "invite/dismiss" | "login-link" | "login/remove" | "logout-all" | "machine/revoke" | "password" | "invite/decide" | "project/new" | "project/share" | "project/link" | "project/leave" | "project/remove" | "project/unlink" | "project/repo" | "entry" | "entry/refuse", body: Record<string, unknown>): Promise<unknown> {
+export async function post(action: "answer" | "ack" | "send" | "push/subscribe" | "push/unsubscribe" | "invite" | "invite/withdraw" | "invite/dismiss" | "login-link" | "login/remove" | "logout-all" | "machine/revoke" | "password" | "invite/decide" | "project/new" | "project/share" | "project/link" | "project/leave" | "project/remove" | "project/unlink" | "project/repo" | "entry" | "entry/refuse" | "group/new" | "group/rename" | "group/delete" | "group/order" | "group/place" | "slot/add" | "slot/remove" | "slot/move", body: Record<string, unknown>): Promise<unknown> {
   const res = await fetch(`/ui/api/${action}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
   const out = (await res.json().catch(() => ({}))) as { error?: string };
   if (!res.ok) throw new Error(out.error ?? `the hub answered ${res.status}`);

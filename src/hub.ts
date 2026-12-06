@@ -145,6 +145,7 @@ export interface AskRow {
   reminded_at: number | null;
   stale_at: number | null;                 // also: a hold ask's date passed and its asker was told
   decision_json?: string | null;
+  card?: string | null; // the item on a board where it can be answered too (0.35.0); shown only to the asked person
 }
 
 // An ask as a decision record (the suite owner's field study, 2026-11-05: what settles at once carries a kind, a
@@ -204,15 +205,41 @@ export interface HubOptions {
   sendsPerMinute?: number;
   onlineWindowS?: number;
   sweep?: boolean; // false: a reader beside the hub process (the admin CLI); it never sweeps, since it has no notifier
+  frameOrigins?: string[]; // origins a person may put on their page as a board view (AXOS_FRAME_ORIGINS); none by default
 }
 
 const NAME_RE = /^[a-z0-9][a-z0-9._-]{0,47}$/;
+
+// An ask's card: exactly https://<host>/b/<board>#<widget>/<item>, parsed with URL; no user, no port but the default,
+// nothing else in the path, no query. Anything else is refused with what the form is.
+export function askCard(x: unknown): string {
+  const form = "card must be https://<host>/b/<board>#<widget>/<item> (letters, digits, . _ -)";
+  if (typeof x !== "string" || x.length > 500) throw new AxosError(form);
+  let u: URL;
+  try { u = new URL(x); } catch { throw new AxosError(form); }
+  if (u.protocol !== "https:" || u.username || u.password || u.port || u.search) throw new AxosError(form);
+  if (!/^\/b\/[A-Za-z0-9._-]+$/.test(u.pathname) || !/^#[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(u.hash)) throw new AxosError(form);
+  return u.href;
+}
+
+// An https origin, normalised through URL (a path, a trailing slash or upper case drop away), or null.
+export function httpsOrigin(x: string): string | null {
+  try { const u = new URL(String(x).trim()); return u.protocol === "https:" && !u.username && !u.password ? u.origin : null; } catch { return null; }
+}
+
+// The placeholder a board view's address may hold for its group's projects; URL parsing encodes the braces in a path.
+const SLOT_TOKEN = /\{projects\}|%7Bprojects%7D/i;
+const SLOT_TOKEN_ALL = /\{projects\}|%7Bprojects%7D/gi;
 const MAX_SUMMARY = 300;
 const MAX_BODY = 64_000;
 const MAX_BRIEF = 2_000;
 const MAX_REPO = 300; // where a project's code is: one git address
 const INVITE_SETTLED_SHOWN_MS = 7 * 86_400_000; // a used or expired invite stays in the maker's list this long, unless cleared
 const MAX_NOTE = 1_000; // a subscription's note
+const MAX_GROUP_NAME = 60; // a page group's name
+const MAX_GROUPS = 50;     // page groups per person
+const MAX_SLOTS = 4;       // board views on a person's page
+const MAX_SLOT_URL = 500;
 const MAX_ACK_NOTE = 200;
 export const MAX_IMAGE = 5 * 1024 * 1024;
 const MAX_IMAGES = 4; // per question
@@ -387,11 +414,13 @@ export class Hub {
   private linkSecret: string;
   private webPush: WebPush | null;
   readonly vapid: VapidKeys;
+  readonly frameOrigins: ReadonlySet<string>;
 
   constructor(readonly db: Database, opts: HubOptions = {}) {
     this.now = opts.now ?? Date.now;
     this.notifier = opts.notifier ?? nullNotifier;
     this.publicUrl = (opts.publicUrl ?? "").replace(/\/$/, "");
+    this.frameOrigins = new Set((opts.frameOrigins ?? []).map((o) => httpsOrigin(o)).filter((o): o is string => !!o));
     this.sendsPerMinute = opts.sendsPerMinute ?? 60;
     this.onlineWindowMs = (opts.onlineWindowS ?? 600) * 1000;
     this.sweeps = opts.sweep ?? true;
@@ -662,6 +691,7 @@ export class Hub {
         removed.push(this.projectName(p) ?? p);
         this.deleteProject(p);
       }
+      for (const t of ["page_slots", "page_group_members", "page_groups"]) this.db.query(`DELETE FROM ${t} WHERE human = ?`).run(name);
       this.db.query("DELETE FROM humans WHERE name = ?").run(name);
       this.event("admin", "human.removed", null, { human: name, projects_removed: removed, agents: agents.length });
       return { projects_removed: removed, agents_removed: agents.length };
@@ -684,7 +714,7 @@ export class Hub {
 
   // Only for a project that carried no message (nothing of anyone's history is in it).
   private deleteProject(p: string): void {
-    for (const t of ["roles", "leases", "lease_waiters", "subscriptions", "landings", "project_aliases", "memberships", "human_projects", "sessions"]) {
+    for (const t of ["roles", "leases", "lease_waiters", "subscriptions", "landings", "project_aliases", "memberships", "human_projects", "sessions", "page_group_members"]) {
       this.db.query(`DELETE FROM ${t} WHERE project = ?`).run(p);
     }
     this.db.query("DELETE FROM project_links WHERE a = ? OR b = ?").run(p, p);
@@ -1387,6 +1417,7 @@ export class Hub {
   // Takes a human and all their agents out of a project: their sessions there end, their roles and leases there are freed.
   removeHumanFromProject(human: string, project: string): void {
     const r = this.db.query("DELETE FROM human_projects WHERE human = ? AND project = ?").run(human, project);
+    this.db.query("DELETE FROM page_group_members WHERE human = ? AND project = ?").run(human, project);
     const agents = (this.db.query("SELECT id FROM agents WHERE human = ?").all(human) as { id: string }[]).map((a) => a.id);
     let m = 0;
     for (const id of agents) m += this.db.query("DELETE FROM memberships WHERE agent_id = ? AND project = ?").run(id, project).changes;
@@ -3705,12 +3736,186 @@ export class Hub {
     this.systemMessage(s.project, this.liveBox(s.subscriber), "note", summary, body);
   }
 
+  // ---------------------------------------------------------------- the person's page: groups
+  // A group orders the person's page and sidebar; no hub logic reads it. Only the page (state, /ui/api/group/*) and the
+  // group commands (/api/me, op group-get and group-set) call these, always as that person and on their own projects.
+
+  // The person's groups in their order, each with its members in order; a project they are no longer in is left out.
+  pageGroups(human: string): { id: string; name: string; members: string[] }[] {
+    const mine = new Set(this.projectsOfHuman(human));
+    const groups = this.db.query("SELECT id, name FROM page_groups WHERE human = ? ORDER BY position, created_at").all(human) as { id: string; name: string }[];
+    const members = this.db.query("SELECT grp, project FROM page_group_members WHERE human = ? ORDER BY position").all(human) as { grp: string; project: string }[];
+    return groups.map((g) => ({ ...g, members: members.filter((m) => m.grp === g.id && mine.has(m.project)).map((m) => m.project) }));
+  }
+
+  // One of the person's own groups, or an error that names nothing of anyone else's.
+  private ownGroup(human: string, id: string): { id: string; name: string } {
+    const g = this.db.query("SELECT id, name FROM page_groups WHERE id = ? AND human = ?").get(String(id), human) as { id: string; name: string } | null;
+    if (!g) throw new AxosError(`you have no group '${oneLine(String(id), 40)}'`);
+    return g;
+  }
+
+  private groupName(name: string): string {
+    const n = oneLine(String(name ?? ""), MAX_GROUP_NAME);
+    if (!n) throw new AxosError("a group needs a name");
+    return n;
+  }
+
+  createGroup(human: string, name: string): { id: string; name: string } {
+    const n = this.groupName(name);
+    const count = (this.db.query("SELECT COUNT(*) AS n FROM page_groups WHERE human = ?").get(human) as { n: number }).n;
+    if (count >= MAX_GROUPS) throw new AxosError(`at most ${MAX_GROUPS} groups`);
+    const id = newId("grp");
+    this.db.query("INSERT INTO page_groups (id, human, name, position, created_at) VALUES (?, ?, ?, ?, ?)").run(id, human, n, count, this.now());
+    return { id, name: n };
+  }
+
+  renameGroup(human: string, id: string, name: string): { id: string; name: string } {
+    const g = this.ownGroup(human, id);
+    const n = this.groupName(name);
+    this.db.query("UPDATE page_groups SET name = ? WHERE id = ?").run(n, g.id);
+    return { id: g.id, name: n };
+  }
+
+  // Its projects go back to the ungrouped part of the page; its board views to the top of the page.
+  deleteGroup(human: string, id: string): void {
+    const g = this.ownGroup(human, id);
+    // A view that follows this group has nothing left to follow: it goes with the group. Fixed views move to the top.
+    const following = (this.db.query("SELECT id, address FROM page_slots WHERE grp = ? AND human = ?").all(g.id, human) as { id: number; address: string }[]).filter((r) => SLOT_TOKEN.test(r.address));
+    this.db.transaction(() => {
+      for (const r of following) this.db.query("DELETE FROM page_slots WHERE id = ?").run(r.id);
+      this.db.query("DELETE FROM page_group_members WHERE grp = ?").run(g.id);
+      this.db.query("DELETE FROM page_groups WHERE id = ?").run(g.id);
+    })();
+  }
+
+  // The groups in this order; ids left out keep their place after the named ones.
+  orderGroups(human: string, ids: string[]): void {
+    const all = (this.db.query("SELECT id FROM page_groups WHERE human = ? ORDER BY position, created_at").all(human) as { id: string }[]).map((g) => g.id);
+    for (const id of ids) if (!all.includes(id)) this.ownGroup(human, id);
+    const order = [...new Set(ids), ...all.filter((id) => !ids.includes(id))];
+    this.db.transaction(() => { order.forEach((id, i) => this.db.query("UPDATE page_groups SET position = ? WHERE id = ?").run(i, id)); })();
+  }
+
+  // A project of the person's into a group (at index, else last), or out of every group (null). A project is in at most
+  // one group, so placing it moves it.
+  placeProject(human: string, project: string, group: string | null, index?: number): void {
+    if (!this.humanInProject(human, project)) throw new AxosError("you are not in that project");
+    const g = group === null ? null : this.ownGroup(human, group);
+    this.db.transaction(() => {
+      this.db.query("DELETE FROM page_group_members WHERE human = ? AND project = ?").run(human, project);
+      if (!g) return;
+      const rest = (this.db.query("SELECT project FROM page_group_members WHERE grp = ? ORDER BY position").all(g.id) as { project: string }[]).map((r) => r.project);
+      const at = index === undefined || !Number.isInteger(index) ? rest.length : Math.max(0, Math.min(index, rest.length));
+      rest.splice(at, 0, project);
+      this.db.query("DELETE FROM page_group_members WHERE grp = ?").run(g.id);
+      rest.forEach((p, i) => this.db.query("INSERT INTO page_group_members (grp, human, project, position) VALUES (?, ?, ?, ?)").run(g.id, human, p, i));
+    })();
+  }
+
+  // The person's group of exactly this name (after cleaning), if any: a repeated "make it" finds the one made before.
+  groupNamed(human: string, name: string): { id: string; name: string } | null {
+    const n = oneLine(String(name ?? ""), MAX_GROUP_NAME);
+    return n ? this.db.query("SELECT id, name FROM page_groups WHERE human = ? AND name = ? ORDER BY position LIMIT 1").get(human, n) as { id: string; name: string } | null : null;
+  }
+
+  // The group a project of the person's is in, if any.
+  groupOf(human: string, project: string): { id: string; name: string } | null {
+    return this.db.query("SELECT g.id, g.name FROM page_group_members m JOIN page_groups g ON g.id = m.grp WHERE m.human = ? AND m.project = ?")
+      .get(human, project) as { id: string; name: string } | null;
+  }
+
+  // A folder as the plugin found it on the person's machine: the project its config or trusted .axos.json names, or
+  // else its git remotes, matched against the remotes the person connected elsewhere. Only the person's own projects.
+  folderProject(human: string, folder: { ref?: string | null; remotes?: string[] }): string | null {
+    const mine = this.projectsOfHuman(human);
+    if (folder.ref) {
+      try { const id = this.projectId(String(folder.ref), mine); if (id) return id; } catch { /* ambiguous: not resolved */ }
+    }
+    const keys = new Set((folder.remotes ?? []).filter((r) => typeof r === "string"));
+    return this.remotesOf(human).find((r) => keys.has(r.remote))?.project ?? null;
+  }
+
+  // ---------------------------------------------------------------- the person's page: board views (slots)
+  // A slot frames a view of another tool on the person's own page. Only the person adds one, by a same-origin post from
+  // the page, never from a link; only on an origin the operator allowed; never on the hub's own host. Only the page
+  // reads them: they stay out of health, metrics and everyone else's views.
+
+  // A view whose address holds {projects} follows its group: the address is written from the group's projects each time
+  // the page reads it, so the view changes with the group and the other tool never learns the group's name. `template`
+  // is the address as the person typed it, null for a fixed one.
+  pageSlots(human: string): { id: number; address: string; template: string | null; origin: string; group: string | null }[] {
+    const rows = this.db.query("SELECT id, address, grp FROM page_slots WHERE human = ? ORDER BY id").all(human) as { id: number; address: string; grp: string | null }[];
+    const groups = new Map(this.pageGroups(human).map((g) => [g.id, g.members]));
+    // An origin the operator has since withdrawn is not framed any more; the slot stays so the person can remove it.
+    return rows.map((r) => {
+      const follows = SLOT_TOKEN.test(r.address);
+      const names = (groups.get(r.grp ?? "") ?? []).map((p) => this.projectName(p)).filter((n): n is string => !!n);
+      const origin = new URL(r.address).origin;
+      const list = names.map((n) => encodeURIComponent(n).replace(/%2F/g, "/")).join(",");
+      let address = follows ? r.address.replace(SLOT_TOKEN_ALL, () => list) : r.address;
+      // Names hold only [a-z0-9._-], so the site cannot change; checked anyway, and an empty list stands in if it did.
+      if (new URL(address).origin !== origin) address = r.address.replace(SLOT_TOKEN_ALL, () => "");
+      return { id: r.id, address, template: follows ? r.address : null, origin, group: r.grp };
+    });
+  }
+
+  // The origins the person's page may frame: their slots' origins still on the operator's list.
+  slotOrigins(human: string): string[] {
+    return [...new Set(this.pageSlots(human).map((s) => s.origin).filter((o) => this.frameOrigins.has(o)))];
+  }
+
+  // requestOrigin: the origin the page was reached at, refused too (a hub behind several names).
+  addSlot(human: string, address: string, group: string | null, requestOrigin?: string): { id: number; address: string } {
+    const href = this.slotAddress(address, requestOrigin);
+    if (group !== null) this.ownGroup(human, group);
+    if (SLOT_TOKEN.test(new URL(href).host)) throw new AxosError("{projects} goes in the path or the query, not the host");
+    if (group === null && SLOT_TOKEN.test(href)) throw new AxosError("an address with {projects} follows a group: pick the group");
+    const n = (this.db.query("SELECT COUNT(*) AS n FROM page_slots WHERE human = ?").get(human) as { n: number }).n;
+    if (n >= MAX_SLOTS) throw new AxosError(`at most ${MAX_SLOTS} board views on a page`);
+    const r = this.db.query("INSERT INTO page_slots (human, address, grp, created_at) VALUES (?, ?, ?, ?)").run(human, href, group, this.now());
+    return { id: Number(r.lastInsertRowid), address: href };
+  }
+
+  removeSlot(human: string, id: number): void {
+    const r = this.db.query("DELETE FROM page_slots WHERE id = ? AND human = ?").run(Number(id), human);
+    if (!r.changes) throw new AxosError("you have no such board view");
+  }
+
+  moveSlot(human: string, id: number, group: string | null): void {
+    if (group !== null) this.ownGroup(human, group);
+    const row = this.db.query("SELECT address FROM page_slots WHERE id = ? AND human = ?").get(Number(id), human) as { address: string } | null;
+    if (row && group === null && SLOT_TOKEN.test(row.address)) throw new AxosError("this view follows a group: it moves to another group, or is removed");
+    const r = this.db.query("UPDATE page_slots SET grp = ? WHERE id = ? AND human = ?").run(group, Number(id), human);
+    if (!r.changes) throw new AxosError("you have no such board view");
+  }
+
+  private slotAddress(address: string, requestOrigin?: string): string {
+    let u: URL;
+    try { u = new URL(String(address ?? "").trim()); } catch { throw new AxosError("a board view needs an https address"); }
+    if (u.protocol !== "https:") throw new AxosError("a board view needs an https address");
+    if (u.username || u.password) throw new AxosError("a board view's address carries no user or password");
+    if (u.href.length > MAX_SLOT_URL) throw new AxosError(`a board view's address is at most ${MAX_SLOT_URL} characters`);
+    const own = [this.publicUrl, requestOrigin].map((x) => { try { return x ? new URL(x) : null; } catch { return null; } }).filter((x): x is URL => !!x);
+    for (const o of own) {
+      // The hub's own host on any port. A sibling host of the same site may be framed: the page's writes check the exact
+      // Origin and its login is a __Host- cookie, so a sibling gains nothing by being framed that it lacks in its own
+      // tab (the joint design, "Same-site and vinea's origin", 2026-12-06).
+      if (o.hostname.toLowerCase() === u.hostname.toLowerCase()) throw new AxosError("a board view cannot be on the hub's own host");
+    }
+    if (!this.frameOrigins.has(u.origin)) throw new AxosError(`the hub's operator has not allowed board views from ${u.origin}`);
+    return u.href;
+  }
+
   // ---------------------------------------------------------------- asks to humans
 
-  askHuman(agentId: string, input: { project: string; human: string; question: string; options?: string[]; default_answer?: string; deadline_s?: number; remind_s?: number; summary?: string; as?: string; session?: string; images?: string[]; decision?: Decision }):
+  askHuman(agentId: string, input: { project: string; human: string; question: string; options?: string[]; default_answer?: string; deadline_s?: number; remind_s?: number; summary?: string; as?: string; session?: string; images?: string[]; decision?: Decision; card?: string }):
     { ask_id: number; message_id: number; pushed: boolean } {
     const asker = this.seat(agentId, input.project, input.as, input.session);
     if (!this.humanInProject(input.human, input.project)) throw new AxosError(`human '${input.human}' is not in project '${input.project}'`);
+    const card = input.card === undefined ? null : askCard(input.card);
+    // A card ask is answered by the person, on the card or here; it never settles itself by a date.
+    if (card && (input.default_answer !== undefined || input.deadline_s)) throw new AxosError("card cannot go with default_answer or deadline_s: the person answers a card ask themselves");
     const images = this.unclaimedImages(agentId, input.images ?? []);
     const options = input.options ?? [];
     if (input.default_answer !== undefined && options.length && !options.includes(input.default_answer)) {
@@ -3749,9 +3954,9 @@ export class Hub {
       project: input.project, to: [`human:${input.human}`], type: "ask", summary, body, priority: "high", no_push: true,
     });
     const res = this.db.query(
-      `INSERT INTO asks (project, asker, human, question, options_json, default_answer, deadline, remind_at, message_id, decision_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO asks (project, asker, human, question, options_json, default_answer, deadline, remind_at, message_id, decision_json, card) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(input.project, asker, input.human, input.question, JSON.stringify(options), input.default_answer ?? null, deadline, remind, sent.id,
-      Object.keys(decision).length ? JSON.stringify(decision) : null);
+      Object.keys(decision).length ? JSON.stringify(decision) : null, card);
     const askId = Number(res.lastInsertRowid);
     for (const i of images) this.db.query("UPDATE attachments SET ask_id = ? WHERE id = ?").run(askId, i.id);
     // A question from another person's side counts against their cap like any push of theirs.

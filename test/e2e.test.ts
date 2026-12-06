@@ -230,6 +230,18 @@ test("presence tells a session that wakes from one that only listens; an older p
   expect(rc()).toBe(1);
   await hook(`plugin/${VERSION}`, { wake: true, remote: false });
   expect(rc()).toBe(1);
+  // A typed prompt moves the main seat only from plugin 0.25.10 on: older plugins sent `prompt` for every wake-up too.
+  const prompted = hub.prompted.bind(hub);
+  let moves = 0;
+  hub.prompted = (sid: string) => { moves++; return prompted(sid); };
+  await hook("plugin/0.25.9", { prompt: true });
+  await hook("plugin/0.1.0", { prompt: true });
+  await hook("curl/8", { prompt: true });
+  expect(moves).toBe(0);
+  await hook("plugin/0.25.10", { prompt: true });
+  await hook(`plugin/${PLUGIN}`, { prompt: true });
+  expect(moves).toBe(2);
+  hub.prompted = prompted;
   await hook(`plugin/${VERSION}`, { remote: false });
   expect(rc()).toBe(0);
 });
@@ -283,7 +295,12 @@ test("the human page: key login, the state document, answering an ask; the app s
   const prog = await fetch(`${base}/ui/login/${hub.createLoginLink("alice").token}`, { method: "POST", redirect: "manual", headers: { "user-agent": "vinea axos-bridge" } });
   expect(prog.status).toBe(303);
   expect(hub.logins("alice").map((l) => l.label)).toContain("program: vinea axos-bridge");
-  const raw = await (await fetch(`${base}/ui/api/state`, { headers: { cookie } })).text();
+  // A request another page fires (a sibling host of the same site carries the cookie) marks nothing as shown.
+  for (const site of ["same-site", "cross-site"]) {
+    await fetch(`${base}/ui/api/state`, { headers: { cookie, "sec-fetch-site": site } });
+    expect(hub.receipts(forPage)[0]!.shown_at).toBeNull();
+  }
+  const raw = await (await fetch(`${base}/ui/api/state`, { headers: { cookie, "sec-fetch-site": "same-origin" } })).text();
   expect(raw).not.toMatch(/prj_|agt_/);
   // Listed on the page counts as shown: the sender's receipt says so.
   expect(hub.receipts(forPage)[0]!.shown_at).not.toBeNull();
@@ -2248,4 +2265,151 @@ test("the page login over https is a __Host- cookie; an old browser cookie moves
   expect(confirmed.status).toBe(303);
   const bad = await fetch(`${base}/ui/api/state?peek=1`, { headers: { cookie: "axos_ui=%E0", ...https } });
   expect(bad.status).toBe(401);
+});
+
+test("page groups over the page API: the person's own, refused for another person's (0.35.0)", async () => {
+  const login = async (key: string) => (await fetch(`${base}/ui?key=${key}`, { redirect: "manual" })).headers.get("set-cookie")!.split(";")[0]!;
+  const cookie = await login(uiKey);
+  const post = (c: string, path: string, body: unknown) =>
+    fetch(`${base}/ui/api/${path}`, { method: "POST", body: JSON.stringify(body), headers: { cookie: c, "Content-Type": "application/json" } });
+  const made = await (await post(cookie, "group/new", { name: "Work" })).json() as { id: string; name: string };
+  expect(made.name).toBe("Work");
+  expect((await post(cookie, "group/place", { project: "alice/shop", group: made.id })).status).toBe(200);
+  const st = await (await fetch(`${base}/ui/api/state?peek=1`, { headers: { cookie } })).json() as { groups: { id: string; name: string; members: string[] }[] };
+  expect(st.groups).toEqual([{ id: made.id, name: "Work", members: ["alice/shop"] }]);
+  // Another person: sees no groups of alice's, cannot change them, cannot place alice's project, learns nothing.
+  const bobKey = hub.addHuman("grouper").uiKey;
+  const bob = await login(bobKey);
+  const bst = await (await fetch(`${base}/ui/api/state?peek=1`, { headers: { cookie: bob } })).json() as { groups: unknown[] };
+  expect(bst.groups).toEqual([]);
+  const r1 = await post(bob, "group/rename", { id: made.id, name: "mine" });
+  expect([r1.status, await r1.json()]).toEqual([400, { error: `you have no group '${made.id}'` }]);
+  const own = await (await post(bob, "group/new", { name: "B" })).json() as { id: string };
+  const r2 = await post(bob, "group/place", { project: "alice/shop", group: own.id });
+  expect(r2.status).not.toBe(200);
+  expect(JSON.stringify(await r2.json())).not.toContain("prj_");
+  expect((await post(cookie, "group/delete", { id: made.id })).status).toBe(200);
+});
+
+test("board views: made only by the page's own post, the page frames exactly the person's origins, never cached (0.35.0)", async () => {
+  const h = new Hub(openDb(":memory:"), { frameOrigins: ["https://boards.other.example", "https://more.elsewhere.example"] });
+  const key = h.addHuman("viewer").uiKey;
+  const otherKey = h.addHuman("other").uiKey;
+  const srv = Bun.serve({ port: 0, hostname: "127.0.0.1", idleTimeout: 0, fetch: makeFetch(h) });
+  const at = `http://127.0.0.1:${srv.port}`;
+  const dist = mkdtempSync(join(tmpdir(), "axos-dist-"));
+  writeFileSync(join(dist, "index.html"), "<!doctype html><title>AXOS</title>");
+  const before = process.env.AXOS_WEB_DIST;
+  process.env.AXOS_WEB_DIST = dist;
+  try {
+    const login = async (k: string) => (await fetch(`${at}/ui?key=${k}`, { redirect: "manual" })).headers.get("set-cookie")!.split(";")[0]!;
+    const cookie = await login(key);
+    const other = await login(otherKey);
+    const add = (c: string, body: unknown, headers: Record<string, string> = {}) =>
+      fetch(`${at}/ui/api/slot/add`, { method: "POST", body: JSON.stringify(body), headers: { cookie: c, "Content-Type": "application/json", ...headers } });
+    // Another site cannot make one for the person; a link with the address in it makes nothing.
+    expect((await add(cookie, { address: "https://boards.other.example/b/x" }, { origin: "https://evil.example" })).status).toBe(403);
+    await fetch(`${at}/ui?slot=https://boards.other.example/b/x`, { headers: { cookie } });
+    expect(h.pageSlots("viewer")).toEqual([]);
+    const csp = async (c: string) => {
+      const r = await fetch(`${at}/ui`, { headers: { cookie: c } });
+      expect(r.headers.get("cache-control")).toBe("private, no-store");
+      expect(r.headers.get("vary")).toBe("Cookie");
+      expect(r.headers.get("cross-origin-opener-policy")).toBe("same-origin");
+      return r.headers.get("content-security-policy")!;
+    };
+    expect(await csp(cookie)).toContain("frame-src 'none'");
+    const made = await (await add(cookie, { address: "https://boards.other.example/b/x#w" })).json() as { id: number };
+    expect(made.id).toBeGreaterThan(0);
+    expect(await csp(cookie)).toMatch(/; frame-src https:\/\/boards\.other\.example$/);
+    expect(await csp(cookie)).toContain("frame-ancestors 'none'");
+    // The other person's page frames nothing of the first person's, and their state lists no slot of it.
+    expect(await csp(other)).toContain("frame-src 'none'");
+    const st = await (await fetch(`${at}/ui/api/state?peek=1`, { headers: { cookie: other } })).json() as { slots: unknown[] };
+    expect(st.slots).toEqual([]);
+    const rm = await fetch(`${at}/ui/api/slot/remove`, { method: "POST", body: JSON.stringify({ id: made.id }), headers: { cookie: other, "Content-Type": "application/json" } });
+    expect([rm.status, await rm.json()]).toEqual([400, { error: "you have no such board view" }]);
+    const mine = await (await fetch(`${at}/ui/api/state?peek=1`, { headers: { cookie } })).json() as { slots: unknown[] };
+    expect(mine.slots).toEqual([{ id: made.id, address: "https://boards.other.example/b/x#w", template: null, origin: "https://boards.other.example", group: null, framed: true }]);
+  } finally {
+    if (before === undefined) delete process.env.AXOS_WEB_DIST; else process.env.AXOS_WEB_DIST = before;
+    rmSync(dist, { recursive: true, force: true });
+    srv.stop(true);
+  }
+});
+
+test("ask_human's card: refused unless the exact form, shown only on the asked person's page (0.35.0)", async () => {
+  const c = await connect(tokens.dev1!, { "x-axos-project": "shop" });
+  const bad = await call(c, "ask_human", { human: "alice", question: "Merge?", card: "https://boards.example/main" });
+  expect(bad.isError).toBe(true);
+  expect(bad.text).toContain("card must be https://<host>/b/<board>#<widget>/<item>");
+  const both = await call(c, "ask_human", { human: "alice", question: "Merge?", card: "https://boards.example/b/main#w/i", default_answer: "yes", deadline_minutes: 5 });
+  expect(both.text).toContain("card cannot go with");
+  const ok = await call(c, "ask_human", { human: "alice", question: "Merge with card?", options: ["yes", "no"], card: "https://boards.example/b/main#w/i" });
+  expect(ok.isError).toBe(false);
+  expect(ok.text).not.toContain("card");
+  await c.close();
+  const cookie = (await fetch(`${base}/ui?key=${uiKey}`, { redirect: "manual" })).headers.get("set-cookie")!.split(";")[0]!;
+  const st = await (await fetch(`${base}/ui/api/state?peek=1`, { headers: { cookie } })).json() as { asks: { question: string; card: string | null }[] };
+  expect(st.asks.find((a) => a.question === "Merge with card?")!.card).toBe("https://boards.example/b/main#w/i");
+});
+
+test("axos group get|set: the person's own groups, from their machine, JSON in and out; an outsider learns nothing (0.35.0)", async () => {
+  hub.addHuman("gina");
+  const GINA = hub.addProject("gina/notes");
+  hub.addHumanToProject("gina", GINA);
+  const g = hub.addAgent("gina", "gmac", [GINA]);
+  const SIDE = hub.addProject("alice/sidebar-test");
+  hub.addHumanToProject("alice", SIDE);
+  const d = realpathSync(mkdtempSync(join(tmpdir(), "axos-group-")));
+  const setup = (who: string, token: string, folders: { path: string; project: string }[]) => {
+    const home = join(d, who);
+    mkdirSync(home, { recursive: true });
+    writeFileSync(join(home, "token"), `${token}\n`);
+    writeFileSync(join(home, "config.json"), JSON.stringify({ url: base, token_file: join(home, "token"), folders }));
+    return home;
+  };
+  for (const f of ["shop/web", "side", "theirs", "loose"]) mkdirSync(join(d, f), { recursive: true });
+  const alice = setup("alice", tokens.dev1!, [{ path: join(d, "shop"), project: SHOP }, { path: join(d, "side"), project: "alice/sidebar-test" }, { path: join(d, "theirs"), project: GINA }]);
+  const gina = setup("gina", g.token, [{ path: join(d, "shop"), project: SHOP }]);
+  const run = async (home: string, sub: string, input: unknown) => {
+    const p = Bun.spawn(["bun", join(import.meta.dir, "..", "plugin", "bin", "axos.ts"), "group", sub],
+      { cwd: home, env: { ...process.env, HOME: home, AXOS_CONFIG: join(home, "config.json"), XDG_STATE_HOME: home }, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+    p.stdin.write(typeof input === "string" ? input : JSON.stringify(input));
+    p.stdin.end();
+    const [out, err, code] = [await new Response(p.stdout).text(), await new Response(p.stderr).text(), await p.exited];
+    return { out: out.trim() ? JSON.parse(out) : null, err: err.trim(), code };
+  };
+  const made = await run(alice, "set", { folder: join(d, "shop/web"), group: { name: "  Work\nstuff  " } });
+  expect(made.code).toBe(0);
+  expect(made.out.group.name).toBe("Work stuff");
+  const id = made.out.group.id as string;
+  expect((await run(alice, "set", { folder: join(d, "side"), group: { name: "Work stuff" } })).out.group.id).toBe(id); // found, not made twice
+  const got = await run(alice, "get", { folders: [join(d, "shop/web"), join(d, "side"), join(d, "theirs"), join(d, "loose"), "relative/path"] });
+  expect(got.code).toBe(0);
+  expect(got.out.folders[join(d, "shop/web")]).toEqual({ project: "alice/shop", group: { id, name: "Work stuff" } });
+  expect(got.out.folders[join(d, "theirs")]).toBeNull(); // a project alice is not in reads as none, never by name
+  expect(got.out.folders[join(d, "loose")]).toBeNull();
+  expect("relative/path" in got.out.folders).toBe(false);
+  expect(got.out.groups).toEqual([{ id, name: "Work stuff" }]);
+  expect(JSON.stringify(got.out)).not.toContain("notes");
+  expect((await run(alice, "set", { rename: { id, name: "Work" } })).out).toEqual({ group: { id, name: "Work" } });
+  expect((await run(alice, "set", { folder: join(d, "side"), group: null })).out).toEqual({ group: null });
+  // Refusals: one line on stderr, exit 1.
+  const theirs = await run(alice, "set", { folder: join(d, "theirs"), group: { id } });
+  expect(theirs.code).toBe(1);
+  expect(theirs.err).toBe("this folder belongs to no project of yours");
+  expect((await run(alice, "get", "not json")).err).toBe("stdin is not JSON");
+  expect((await run(alice, "set", { folder: join(d, "side"), group: { id: "grp_nope" } })).code).toBe(1);
+  // Gina, in none of alice's projects: alice's group id is nothing to her, alice's project folder is no project of hers.
+  const outsider = await run(gina, "set", { rename: { id, name: "mine now" } });
+  expect(outsider.code).toBe(1);
+  expect(outsider.err).not.toContain("Work");
+  expect((await run(gina, "set", { folder: join(d, "shop/web"), group: { id } })).err).toBe("this folder belongs to no project of yours");
+  const hers = await run(gina, "get", { folders: [join(d, "shop/web")] });
+  expect(hers.out).toEqual({ folders: { [join(d, "shop/web")]: null }, groups: [] });
+  expect(hub.pageGroups("alice").map((x) => x.name)).toEqual(["Work"]);
+  // Straight to the route, a project id of someone else's is not resolved either.
+  const raw = await (await fetch(`${base}/api/me`, { method: "POST", headers: { Authorization: `Bearer ${g.token}`, "Content-Type": "application/json" }, body: JSON.stringify({ op: "group-get", folders: [{ ref: SHOP }, { ref: "alice/shop" }] }) })).json();
+  expect(raw).toEqual({ folders: [null, null], groups: [] });
 });

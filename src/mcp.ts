@@ -214,7 +214,7 @@ export function buildMcpServer(hub: Hub, agent: AgentRow, conn: Connection = {},
       priority: z.enum(PRIORITIES).optional().describe("low: wakes nobody, so it can sit for days with an idle reader; only for news nobody waits on (the default for a note to a whole project). high: pushes a human's phone; rarely (to one person at most 3 per sender per day, then it arrives as normal)"),
       dedupe_key: z.string().optional().describe("Sending twice with the same key delivers once"),
       deliver_at: z.string().optional().describe("Send later: an ISO 8601 time with its offset (2026-11-04T18:00+01:00), at most 30 days ahead. The hub holds it and sends it then to the addresses as they resolve then (a role to whoever holds it then), so it reaches its reader with this machine closed. cancel_send cancels it"),
-      quotes_human: z.boolean().optional().describe("The body is what your human typed to this session, verbatim, as whole lines of one prompt (the summary, if given, one of those lines); the plugin compares it with their recent prompts. Readers see quotes-human=<name> and weigh it as your word; the message stays yours"),
+      quotes_human: z.boolean().optional().describe("The body is what your human typed to this session, verbatim, as whole lines of one prompt (the summary, if given, one of those lines, or for a line over 300 characters exactly its start up to the last space within 299 characters, plus …); the plugin compares it with their recent prompts. Readers see quotes-human=<name> and weigh it as your word; the message stays yours"),
       check: z.boolean().optional().describe("Only check whether the addresses resolve from here: nothing is sent; an address that does not resolve fails with the reason a send would give"),
       as: asArg,
     }, ["queue"]),
@@ -502,6 +502,9 @@ export function buildMcpServer(hub: Hub, agent: AgentRow, conn: Connection = {},
       images: z.array(z.string()).max(4).optional().describe(
         "Up to 4 images shown with the question on their page (a screenshot, a diagram): paths of PNG, JPEG, GIF or WebP files " +
         "inside your repo, up to 5 MB each; the AXOS plugin uploads them. Kept 30 days."),
+      card: z.string().optional().describe(
+        "Where the person can also answer: the item on a board, exactly https://<host>/b/<board>#<widget>/<item>. " +
+        "Their page may then point to it; the phone push keeps its buttons. Not with default_answer or deadline_minutes."),
       as: asArg,
     }),
   }, tool((a) => {
@@ -510,7 +513,7 @@ export function buildMcpServer(hub: Hub, agent: AgentRow, conn: Connection = {},
       project: pr, human: a.human, question: a.question, options: a.options, images: a.images,
       default_answer: a.default_answer, deadline_s: a.deadline_minutes ? a.deadline_minutes * 60 : undefined,
       remind_s: a.remind_hours ? Math.round(a.remind_hours * 3600) : undefined, as: a.as, session: conn.session,
-      decision: { kind: a.kind, recommend: a.recommend, waiting_cost: a.waiting_cost, hands: a.hands },
+      decision: { kind: a.kind, recommend: a.recommend, waiting_cost: a.waiting_cost, hands: a.hands }, card: a.card,
     });
     const to = addr(hub.seat(agent.id, pr, a.as, conn.session));
     return `Asked ${a.human} (ask ${r.ask_id})${r.pushed ? ", pushed to their phone" : ""}. ` +

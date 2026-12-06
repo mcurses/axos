@@ -199,7 +199,11 @@ async function page(hub: Hub, req: Request, url: URL): Promise<Response> {
     if (auth!.read_only && !(req.method === "GET" && ["/ui/api/state", "/ui/api/conversation"].includes(url.pathname))) return json({ error: "this login only reads" }, 403);
     // peek=1: a program reading for the person (a board that mirrors the inbox) marks nothing as shown or seen; only a
     // screen the person looks at does.
-    if (req.method === "GET" && url.pathname === "/ui/api/state") return json(hub.display(JSON.stringify(state(hub, human, url.searchParams.get("peek") !== "1" && !auth!.read_only)), { human }));
+    // Only the page itself marks anything shown: a request another page fires (a sibling host on the same site carries
+    // the SameSite cookie too) is a peek, so it cannot fake a "shown" receipt (security read 2026-12-06, finding 2).
+    const fetchSite = req.headers.get("sec-fetch-site");
+    const marks = url.searchParams.get("peek") !== "1" && !auth!.read_only && (!fetchSite || fetchSite === "same-origin");
+    if (req.method === "GET" && url.pathname === "/ui/api/state") return json(hub.display(JSON.stringify(state(hub, human, marks)), { human }));
     // One seat's conversation with this person: their lines to the role and what reached them in those threads.
     // Listed on a screen the person looks at is shown, as in the state above.
     if (req.method === "GET" && url.pathname === "/ui/api/conversation") {
@@ -208,7 +212,7 @@ async function page(hub: Hub, req: Request, url: URL): Promise<Response> {
       if (!project) return json({ error: hub.display(`no role '${oneLine(role, 60)}' in a project of yours`, { human }) }, 404);
       try {
         const rows = hub.conversation(human, project, role);
-        if (url.searchParams.get("peek") !== "1" && !auth!.read_only) hub.markShown([`human:${human}`], rows.filter((m) => !m.mine).map((m) => m.id));
+        if (marks) hub.markShown([`human:${human}`], rows.filter((m) => !m.mine).map((m) => m.id));
         return json(hub.display(JSON.stringify({ project, role, messages: rows.map((m) => ({
           id: m.id, mine: m.mine, read: m.read, from: m.mine ? human : hub.senderTitle(m.sender), type: m.type, created_at: m.created_at,
           summary: m.summary, body: m.body, from_device: m.from_device ?? null,
@@ -299,6 +303,29 @@ async function page(hub: Hub, req: Request, url: URL): Promise<Response> {
       } else if (url.pathname === "/ui/api/push/unsubscribe") {
         hub.pushUnsubscribe(human, str("endpoint"));
         return json({ ok: true });
+      } else if (url.pathname === "/ui/api/group/new") {
+        // Page groups: only the person edits them, here (or through their own group commands); no session moves things.
+        return json(hub.createGroup(human, str("name")));
+      } else if (url.pathname === "/ui/api/group/rename") {
+        return json(hub.renameGroup(human, str("id"), str("name")));
+      } else if (url.pathname === "/ui/api/group/delete") {
+        hub.deleteGroup(human, str("id"));
+        return json({ ok: true });
+      } else if (url.pathname === "/ui/api/group/order") {
+        hub.orderGroups(human, Array.isArray(b.ids) ? (b.ids as unknown[]).filter((x): x is string => typeof x === "string") : []);
+        return json({ ok: true });
+      } else if (url.pathname === "/ui/api/group/place") {
+        hub.placeProject(human, pid(str("project")), str("group") || null, typeof b.index === "number" ? b.index : undefined);
+        return json({ ok: true });
+      } else if (url.pathname === "/ui/api/slot/add") {
+        // A board view is made only here: a same-origin post from the page (checked above), never from a link.
+        return json(hub.addSlot(human, str("address"), str("group") || null, url.origin));
+      } else if (url.pathname === "/ui/api/slot/remove") {
+        hub.removeSlot(human, Number(b.id));
+        return json({ ok: true });
+      } else if (url.pathname === "/ui/api/slot/move") {
+        hub.moveSlot(human, Number(b.id), str("group") || null);
+        return json({ ok: true });
       } else if (url.pathname === "/ui/api/ack") {
         if (b.all === true) return json({ ok: true, acked: hub.ackAllUpdates(`human:${human}`) });
         hub.ack(`human:${human}`, [Number(b.id)]);
@@ -333,11 +360,19 @@ async function page(hub: Hub, req: Request, url: URL): Promise<Response> {
   }
 
   if (req.method !== "GET") return new Response("method not allowed\n", { status: 405 });
-  return asset(url.pathname);
+  // The page may frame exactly this person's board views: their slot origins, still on the operator's list.
+  return asset(url.pathname, human ? hub.slotOrigins(human) : []);
 }
 
 // The built app. Hashed files under assets/ are cached for good; everything else is the app's index.
-function asset(path: string): Response {
+// The page's CSP for one person: frame-src names exactly their slot origins (each one normalised through URL.origin
+// when it was stored and when the operator's list was read), or 'none'.
+export function pageCsp(frames: string[]): string {
+  const ok = frames.filter((o) => /^https:\/\/[A-Za-z0-9.-]+(:\d+)?$/.test(o));
+  return `${CSP}; frame-src ${ok.length ? ok.join(" ") : "'none'"}`;
+}
+
+function asset(path: string, frames: string[] = []): Response {
   const DIST = dist();
   const rel = path.replace(/^\/ui\/?/, "");
   const file = resolve(DIST, rel);
@@ -354,8 +389,11 @@ function asset(path: string): Response {
     return new Response("The page is not built: run `bun install && bun run build` in web/.\n", { status: 503, headers: { "Content-Type": "text/plain; charset=utf-8" } });
   }
   return new Response(readFileSync(index), { headers: {
-    "Content-Type": TYPES[".html"]!, "Cache-Control": "no-cache", "Content-Security-Policy": CSP,
+    // Built per person (its frame-src), so never cached for anyone else.
+    "Content-Type": TYPES[".html"]!, "Cache-Control": "private, no-store", "Vary": "Cookie", "Content-Security-Policy": pageCsp(frames),
     "X-Content-Type-Options": "nosniff", "Referrer-Policy": "same-origin",
+    // A popup a framed view opens cannot reach back to this tab (opener.top.location): security read 2026-12-06, finding 1.
+    "Cross-Origin-Opener-Policy": "same-origin",
   } });
 }
 
@@ -368,6 +406,8 @@ function state(hub: Hub, human: string, mark = true) {
     options: JSON.parse(a.options_json) as string[], default_answer: a.default_answer, deadline: a.deadline,
     decision: { ...decisionOf(a), suggested_by: hub.askerHuman(a) === human ? undefined : hub.askerHuman(a) },
     created_at: hub.getMessage(a.message_id)?.created_at ?? null, images: hub.askImages(a.id).map((i) => ({ id: i.id, name: i.name })),
+    // Only the asked person sees it; the page decides whether it points to the card (its origin is one of their views).
+    card: a.card ?? null,
   }));
   if (mark) hub.asksSeen(human, asks.map((a) => a.id));
   // Listed on the page is shown: the sender's receipt says so (asks have their own seen mark above).
@@ -411,5 +451,10 @@ function state(hub: Hub, human: string, mark = true) {
   // Who handles what: this person's own list across their projects, with any proposal from one of their agents.
   const who = hub.entriesOf(human).map((e) => ({ ...e, proposed_by: e.proposed_by ? hub.label(e.proposed_by) : null,
     passed: ((x) => ({ week: x.week, last: x.last && { ...x.last, from: hub.projectName(x.last.from) ?? x.last.from } }))(hub.passOnsTo(human, e.project, e.role)) }));
-  return { human, me, people, invites, pending, push, now: hub.now(), types: MESSAGE_TYPES, asks, inbox, sent, projects, open_roles, who };
+  // The person's page groups: they order and fold this page (and their sidebar, through the group commands), nothing else.
+  const groups = hub.pageGroups(human).map((g) => ({ ...g, members: g.members.map((m) => hub.projectName(m) ?? m) }));
+  // Board views: only the ones the page may frame (their origin still allowed); the rest listed so they can be removed.
+  const allowed = new Set(hub.slotOrigins(human));
+  const slots = hub.pageSlots(human).map((x) => ({ ...x, framed: allowed.has(x.origin) }));
+  return { human, me, people, invites, pending, push, now: hub.now(), types: MESSAGE_TYPES, asks, inbox, sent, projects, open_roles, who, groups, slots };
 }

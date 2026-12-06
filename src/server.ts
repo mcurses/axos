@@ -296,7 +296,9 @@ async function handleHook(hub: Hub, req: Request, agent: AgentRow, conn: Connect
     // first check instead, so it still learns who it is and its person's who-handles-what list (2026-12-01). Not in a
     // wake-up: that text goes to the channel, which the person sees.
     // A prompt: the person typed here, and their main seat may follow (hub.prompted).
-    if (body.event === "check" && body.prompt === true) hub.prompted(session);
+    // Only from plugin 0.25.10 on, which sends it for typed prompts alone; older ones sent it for every wake-up.
+    const client = /^plugin\/(\d+(?:\.\d+)*)$/.exec(req.headers.get("x-axos-client") ?? "")?.[1];
+    if (body.event === "check" && body.prompt === true && client && !older(client, "0.25.10")) hub.prompted(session);
     switch (body.event === "check" && firstHook && conn.project && !body.stop && !body.wake ? "start" : body.event) {
       case "start": {
         const p = conn.project;
@@ -460,6 +462,36 @@ async function handleMe(hub: Hub, req: Request, agent: AgentRow): Promise<Respon
         const name = str("person").toLowerCase();
         const inv = hub.createInvite(name, str("project") ? pid(str("project")) : null, undefined, human);
         return json({ said: [`Send ${name} this link (7 days, once): ${base}/join/${inv.code}`], link: `${base}/join/${inv.code}` });
+      }
+      // The person's page groups, for their own sidebar (`axos group get|set`): folders resolved on their machine,
+      // matched here among their own projects only; a folder of anyone else's project reads as no project. A folder is
+      // at most 20 remotes and a ref of 300 characters (security read 2026-12-06, finding 5).
+      case "group-get": {
+        const folderOf = (x: { ref?: unknown; remotes?: unknown }) => ({ ref: typeof x.ref === "string" ? x.ref.slice(0, 300) : null,
+          remotes: Array.isArray(x.remotes) ? x.remotes.slice(0, 20).filter((r): r is string => typeof r === "string").map((r) => r.slice(0, 300)) : [] });
+        const folders = (Array.isArray(b.folders) ? b.folders : []).slice(0, 500).map((f) => {
+          const x = (f && typeof f === "object" ? f : {}) as { ref?: unknown; remotes?: unknown };
+          const prj = hub.folderProject(human, folderOf(x));
+          return prj ? { project: hub.projectName(prj), group: hub.groupOf(human, prj) } : null;
+        });
+        return json({ folders, groups: hub.pageGroups(human).map((g) => ({ id: g.id, name: g.name })) });
+      }
+      case "group-set": {
+        const g = (b.group && typeof b.group === "object" ? b.group : null) as { id?: unknown; name?: unknown } | null;
+        if (b.rename && typeof b.rename === "object") {
+          const r = b.rename as { id?: unknown; name?: unknown };
+          return json({ group: hub.renameGroup(human, String(r.id ?? ""), String(r.name ?? "")) });
+        }
+        const f = (b.folder && typeof b.folder === "object" ? b.folder : {}) as { ref?: unknown; remotes?: unknown };
+        const prj = hub.folderProject(human, { ref: typeof f.ref === "string" ? f.ref.slice(0, 300) : null,
+          remotes: Array.isArray(f.remotes) ? f.remotes.slice(0, 20).filter((r): r is string => typeof r === "string").map((r) => r.slice(0, 300)) : [] });
+        if (!prj) throw new AxosError("this folder belongs to no project of yours");
+        if (b.group === null) { hub.placeProject(human, prj, null); return json({ group: null }); }
+        if (!g) throw new AxosError("group is {\"id\"}, {\"name\"} or null");
+        const target = typeof g.id === "string" ? { id: g.id } : typeof g.name === "string" ? hub.groupNamed(human, g.name) ?? hub.createGroup(human, g.name) : null;
+        if (!target) throw new AxosError("group is {\"id\"}, {\"name\"} or null");
+        hub.placeProject(human, prj, target.id);
+        return json({ group: hub.groupOf(human, prj) });
       }
       case "remember-remote": hub.rememberRemote(human, str("remote"), str("project")); return json({ said: [] });
       case "forget-remote": hub.forgetRemote(human, str("remote")); return json({ said: [] });
@@ -780,6 +812,8 @@ if (import.meta.main) {
   const hub = new Hub(openDb(dbPath), {
     publicUrl: process.env.AXOS_PUBLIC_URL,
     linkSecret: process.env.AXOS_LINK_SECRET || undefined,
+    // Origins a person may put on their page as a board view; none unless the operator lists them (comma-separated).
+    frameOrigins: (process.env.AXOS_FRAME_ORIGINS ?? "").split(",").map((x) => x.trim()).filter(Boolean),
     notifier: process.env.AXOS_NTFY_URL ? ntfyNotifier(process.env.AXOS_NTFY_URL, process.env.AXOS_NTFY_TOKEN) : undefined,
     // The page's own pushes need a VAPID subject the push services accept: the hub's https URL.
     webPush: /^https:/.test(process.env.AXOS_PUBLIC_URL ?? "") ? (keys) => webPushSender(process.env.AXOS_PUBLIC_URL!.replace(/\/$/, ""), keys) : undefined,

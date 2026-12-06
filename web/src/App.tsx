@@ -9,7 +9,9 @@ import { Composer } from "@/features/composer";
 import { Notifications } from "@/features/notifications";
 import { People } from "@/features/people";
 import { NewProject, PendingRequests, ProjectCard, WhoHandlesWhat } from "@/features/projects";
-import { loadState, NotLoggedIn, type State } from "@/lib/api";
+import { GroupedProjects } from "@/features/groups";
+import { CardPointer, onMyCard, SlotSettings, SlotsSection } from "@/features/slots";
+import { loadState, NotLoggedIn, type Ask, type State } from "@/lib/api";
 import { syncPush } from "@/lib/push";
 import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 
@@ -56,7 +58,10 @@ export default function App() {
   if (error instanceof NotLoggedIn) return <Login />;
   if (!state) return <main className="axos-loading glass text-muted-foreground">{error ? `Could not load: ${error.message}` : "Loading…"}</main>;
 
-  const unread = state.asks.length + state.inbox.length + state.pending.length;
+  // An ask that points to a card on one of the person's own views counts 0 on this page (the badge is unchanged).
+  const onCard = (a: Ask) => onMyCard(a, state.slots ?? []);
+  const asksHere = state.asks.filter((a) => !onCard(a));
+  const unread = asksHere.length + state.inbox.length + state.pending.length;
   return (
     <Tabs className="axos-shell" orientation={wide ? "vertical" : "horizontal"} defaultValue={["people", "projects", "send", "map", "inbox"].includes(location.hash.slice(1)) ? location.hash.slice(1) : location.hash.startsWith("#m") || unread ? "inbox" : "map"} onValueChange={(tab) => history.replaceState(null, "", `#${tab}`)}>
       {/* The sidebar card: who you are, where you are, this device's notifications. On a phone it is the top card. */}
@@ -83,10 +88,11 @@ export default function App() {
           <PendingRequests pending={state.pending} projects={state.projects} onChange={refresh} />
           {/* Two quiet section titles; what matters is the state line under each ("none open", "nothing unread"). */}
           <section className="flex flex-col gap-3">
-            <h2 className="eyebrow">Needs a decision{state.asks.length > 0 && <span className="ml-2 font-normal normal-case tracking-normal">{state.asks.length}</span>}</h2>
-            {state.asks.map((a) => <AskCard key={a.id} ask={a} now={state.now} onDone={refresh} />)}
+            <h2 className="eyebrow">Needs a decision{asksHere.length > 0 && <span className="ml-2 font-normal normal-case tracking-normal">{asksHere.length}</span>}</h2>
+            {state.asks.map((a) => onCard(a) ? <CardPointer key={a.id} ask={a} now={state.now} onDone={refresh} /> : <AskCard key={a.id} ask={a} now={state.now} onDone={refresh} />)}
             {!state.asks.length && <p className="text-muted-foreground text-sm">None open.</p>}
           </section>
+          <SlotsSection slots={state.slots ?? []} groups={state.groups ?? []} />
           <section className="panel flex flex-col gap-3">
             <div className="flex items-center justify-between gap-2">
               <h2 className="eyebrow">Updates{state.inbox.length > 0 && <span className="ml-2 font-normal normal-case tracking-normal">{state.inbox.length} unread</span>}</h2>
@@ -110,8 +116,10 @@ export default function App() {
         <TabsContent value="projects" className="screen-stack">
           <NewProject onChange={refresh} />
           <WhoHandlesWhat who={state.who ?? []} now={state.now} projects={state.projects.filter((p) => !p.pair && p.owner === state.human)} onChange={refresh} />
-          {state.projects.filter((p) => !p.pair).map((p) => <ProjectCard key={p.id} p={p} now={state.now} me={state.human} people={state.people.map((x) => x.name)} operator={state.me.operator} onChange={refresh} />)}
+          <GroupedProjects groups={state.groups ?? []} projects={state.projects.filter((p) => !p.pair)} onChange={refresh}
+            card={(p) => <ProjectCard key={p.id} p={p} now={state.now} me={state.human} people={state.people.map((x) => x.name)} operator={state.me.operator} onChange={refresh} />} />
           {!state.projects.some((p) => !p.pair) && <p className="text-muted-foreground text-sm">No projects yet. In a repo, tell Claude Code "connect this folder to AXOS".</p>}
+          <SlotSettings slots={state.slots ?? []} groups={state.groups ?? []} onChange={refresh} />
         </TabsContent>
         <TabsContent value="people">
           <People state={state} onChange={refresh} />

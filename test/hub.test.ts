@@ -3987,3 +3987,216 @@ test("0.33.0 migration: a database without from_device gains it, its messages ke
     for (const suffix of ["", "-wal", "-shm"]) rmSync(path + suffix, { force: true });
   }
 });
+
+describe("page groups (0.35.0)", () => {
+  test("a person makes, renames, orders and deletes their groups; members are their own projects in order", () => {
+    const g1 = hub.createGroup("alice", "  Work\nstuff <b> ");
+    expect(g1.name).toBe("Work stuff b");
+    const g2 = hub.createGroup("alice", "Play");
+    hub.placeProject("alice", SHOP, g1.id);
+    hub.placeProject("alice", GAME, g1.id, 0);
+    expect(hub.pageGroups("alice")).toEqual([{ id: g1.id, name: "Work stuff b", members: [GAME, SHOP] }, { id: g2.id, name: "Play", members: [] }]);
+    // A project is in at most one group: placing it moves it.
+    hub.placeProject("alice", GAME, g2.id);
+    expect(hub.pageGroups("alice").map((g) => g.members)).toEqual([[SHOP], [GAME]]);
+    hub.orderGroups("alice", [g2.id]);
+    expect(hub.pageGroups("alice").map((g) => g.id)).toEqual([g2.id, g1.id]);
+    expect(hub.renameGroup("alice", g2.id, "Games").id).toBe(g2.id);
+    expect(hub.groupOf("alice", GAME)).toEqual({ id: g2.id, name: "Games" });
+    hub.placeProject("alice", GAME, null);
+    expect(hub.groupOf("alice", GAME)).toBeNull();
+    hub.deleteGroup("alice", g1.id);
+    expect(hub.pageGroups("alice").map((g) => g.id)).toEqual([g2.id]);
+    expect(hub.groupOf("alice", SHOP)).toBeNull();
+    expect(() => hub.createGroup("alice", " \n ")).toThrow("a group needs a name");
+    expect(hub.createGroup("alice", "x".repeat(200)).name.length).toBe(60);
+  });
+
+  test("an outsider can neither read, change nor fill someone's groups, nor learn a project through them", () => {
+    const g = hub.createGroup("alice", "Mine");
+    hub.placeProject("alice", SHOP, g.id);
+    expect(hub.pageGroups("bob")).toEqual([]);
+    expect(refusal(() => hub.renameGroup("bob", g.id, "Bob's"))).toBe(`you have no group '${g.id}'`);
+    expect(refusal(() => hub.deleteGroup("bob", g.id))).toBe(`you have no group '${g.id}'`);
+    expect(refusal(() => hub.placeProject("bob", GAME, g.id))).toBe(`you have no group '${g.id}'`);
+    expect(refusal(() => hub.orderGroups("bob", [g.id]))).toBe(`you have no group '${g.id}'`);
+    // bob is not in alice/shop: he cannot put it in a group of his own, and the refusal names nothing.
+    const bg = hub.createGroup("bob", "B");
+    expect(refusal(() => hub.placeProject("bob", SHOP, bg.id))).toBe("you are not in that project");
+    expect(hub.folderProject("bob", { ref: SHOP })).toBeNull();
+    expect(hub.folderProject("bob", { ref: "alice/shop" })).toBeNull();
+    expect(hub.pageGroups("alice")[0]!.members).toEqual([SHOP]);
+  });
+
+  test("a project the person leaves drops out of their group", () => {
+    const g = hub.createGroup("bob", "B");
+    hub.placeProject("bob", GAME, g.id);
+    hub.removeHumanFromProject("bob", GAME);
+    expect(hub.pageGroups("bob")[0]!.members).toEqual([]);
+    expect(hub.db.query("SELECT COUNT(*) AS n FROM page_group_members WHERE human = 'bob'").get()).toEqual({ n: 0 });
+  });
+
+  test("a folder finds its project by the config's project or by a remote connected elsewhere", () => {
+    hub.rememberRemote("alice", "example.org/a/shop", SHOP);
+    expect(hub.folderProject("alice", { ref: "alice/shop" })).toBe(SHOP);
+    expect(hub.folderProject("alice", { ref: null, remotes: ["example.org/a/shop"] })).toBe(SHOP);
+    expect(hub.folderProject("alice", { remotes: ["example.org/other"] })).toBeNull();
+  });
+});
+
+test("0.35.0 migration: a database without page groups gains them, its projects kept", () => {
+  const path = join(tmpdir(), `axos-groups-${process.pid}-${Date.now()}.db`);
+  try {
+    let db = openDb(path);
+    const h = new Hub(db, { now: () => t });
+    h.addHuman("alice");
+    const p = h.addProject("alice/shop");
+    h.addHumanToProject("alice", p);
+    db.exec("DROP TABLE page_slots; DROP TABLE page_group_members; DROP TABLE page_groups;");
+    db.close();
+    db = openDb(path);
+    const h2 = new Hub(db, { now: () => t });
+    expect(h2.projectsOfHuman("alice")).toEqual([p]);
+    const g = h2.createGroup("alice", "Work");
+    h2.placeProject("alice", p, g.id);
+    expect(h2.pageGroups("alice")).toEqual([{ id: g.id, name: "Work", members: [p] }]);
+    expect(h2.pageSlots("alice")).toEqual([]);
+    db.close();
+  } finally {
+    for (const suffix of ["", "-wal", "-shm"]) rmSync(path + suffix, { force: true });
+  }
+});
+
+describe("board views on the page (0.35.0)", () => {
+  const withOrigins = (origins: string[]) => {
+    const h = new Hub(hub.db, { now: () => t, publicUrl: "https://hub.axos.example", frameOrigins: origins, sweep: false });
+    return h;
+  };
+
+  test("only an operator-allowed https origin, never the hub's own host, at most four, normalised", () => {
+    const h = withOrigins(["https://Boards.Other.example/", "https://boards.axos.example", "http://plain.example", "nonsense"]);
+    expect([...h.frameOrigins]).toEqual(["https://boards.other.example", "https://boards.axos.example"]);
+    expect(refusal(() => h.addSlot("alice", "https://nowhere.example/b/x", null))).toBe("the hub's operator has not allowed board views from https://nowhere.example");
+    expect(refusal(() => h.addSlot("alice", "http://boards.other.example/b/x", null))).toBe("a board view needs an https address");
+    expect(refusal(() => h.addSlot("alice", "https://u:p@boards.other.example/b/x", null))).toBe("a board view's address carries no user or password");
+    expect(refusal(() => h.addSlot("alice", "javascript:alert(1)", null))).toBe("a board view needs an https address");
+    // The hub's own host is refused even when allowed, on any port; a sibling host of the same site is not (2026-12-06).
+    expect(refusal(() => h.addSlot("alice", "https://hub.axos.example/ui", null))).toBe("a board view cannot be on the hub's own host");
+    expect(refusal(() => h.addSlot("alice", "https://boards.other.example/b/x", null, "https://boards.other.example:8443"))).toBe("a board view cannot be on the hub's own host");
+    const sib = h.addSlot("alice", "https://boards.axos.example/b/x", null);
+    h.removeSlot("alice", sib.id);
+    const s = h.addSlot("alice", "https://BOARDS.other.example/b/home?projects=a", null);
+    expect(s.address).toBe("https://boards.other.example/b/home?projects=a");
+    for (let i = 0; i < 3; i++) h.addSlot("alice", `https://boards.other.example/b/${i}`, null);
+    expect(refusal(() => h.addSlot("alice", "https://boards.other.example/b/5", null))).toBe("at most 4 board views on a page");
+    expect(h.slotOrigins("alice")).toEqual(["https://boards.other.example"]);
+    expect(h.slotOrigins("bob")).toEqual([]);
+  });
+
+  test("an outsider cannot see, move or remove someone's views, nor hang one under another's group", () => {
+    const h = withOrigins(["https://boards.other.example"]);
+    const g = h.createGroup("alice", "Work");
+    const s = h.addSlot("alice", "https://boards.other.example/b/x", g.id);
+    expect(h.pageSlots("alice")).toEqual([{ id: s.id, address: "https://boards.other.example/b/x", template: null, origin: "https://boards.other.example", group: g.id }]);
+    expect(h.pageSlots("bob")).toEqual([]);
+    expect(refusal(() => h.removeSlot("bob", s.id))).toBe("you have no such board view");
+    expect(refusal(() => h.moveSlot("bob", s.id, null))).toBe("you have no such board view");
+    expect(refusal(() => h.addSlot("bob", "https://boards.other.example/b/y", g.id))).toBe(`you have no group '${g.id}'`);
+    // A deleted group sends its views to the top of the page; a withdrawn origin stops the framing, the slot stays.
+    h.deleteGroup("alice", g.id);
+    expect(h.pageSlots("alice")[0]!.group).toBeNull();
+    expect(withOrigins([]).slotOrigins("alice")).toEqual([]);
+    h.removeSlot("alice", s.id);
+    expect(h.pageSlots("alice")).toEqual([]);
+  });
+
+  test("a view with {projects} follows its group: the page gets the members' names, the other tool never the group", () => {
+    const h = withOrigins(["https://boards.other.example"]);
+    const g = h.createGroup("alice", "Work");
+    expect(refusal(() => h.addSlot("alice", "https://boards.other.example/embed?projects={projects}", null))).toBe("an address with {projects} follows a group: pick the group");
+    // In the host the site list refuses it already.
+    expect(refusal(() => h.addSlot("alice", "https://{projects}.other.example/embed", g.id))).toContain("has not allowed board views from");
+    const s = h.addSlot("alice", "https://boards.other.example/embed?projects={projects}", g.id);
+    const view = () => h.pageSlots("alice").find((x) => x.id === s.id)!;
+    expect(view().address).toBe("https://boards.other.example/embed?projects=");
+    expect(view().template).toBe("https://boards.other.example/embed?projects={projects}");
+    h.placeProject("alice", SHOP, g.id);
+    h.placeProject("alice", GAME, g.id);
+    expect(view().address).toBe(`https://boards.other.example/embed?projects=${h.projectName(SHOP)},${h.projectName(GAME)}`);
+    expect(view().address).not.toContain("Work");
+    h.placeProject("alice", SHOP, null);
+    expect(view().address).toBe(`https://boards.other.example/embed?projects=${h.projectName(GAME)}`);
+    // An outsider's groups and projects never enter it; it cannot leave its group for the top of the page.
+    expect(refusal(() => h.moveSlot("alice", s.id, null))).toBe("this view follows a group: it moves to another group, or is removed");
+    expect(h.pageSlots("bob")).toEqual([]);
+    // Bob shares GAME: his own group around it changes nothing of Alice's, and he cannot place into her group.
+    const bg = h.createGroup("bob", "Mine");
+    h.placeProject("bob", GAME, bg.id);
+    expect(refusal(() => h.placeProject("bob", GAME, g.id))).toBe(`you have no group '${g.id}'`);
+    expect(view().address).toBe(`https://boards.other.example/embed?projects=${h.projectName(GAME)}`);
+    // A project Alice leaves drops out of the address.
+    h.addHumanToProject("alice", SHOP);
+    h.placeProject("alice", SHOP, g.id);
+    expect(view().address).toBe(`https://boards.other.example/embed?projects=${h.projectName(GAME)},${h.projectName(SHOP)}`);
+    h.removeHumanFromProject("alice", SHOP);
+    expect(view().address).toBe(`https://boards.other.example/embed?projects=${h.projectName(GAME)}`);
+    h.addHumanToProject("alice", SHOP);
+    h.deleteGroup("bob", bg.id);
+    // Deleting the group takes its following views along; a fixed view in it moves to the top.
+    const fixed = h.addSlot("alice", "https://boards.other.example/b/x", g.id);
+    h.deleteGroup("alice", g.id);
+    expect(h.pageSlots("alice").map((x) => [x.id, x.group])).toEqual([[fixed.id, null]]);
+    h.removeSlot("alice", fixed.id);
+  });
+
+});
+
+test("a board view's message: only {type: waiting} with integers, clamped, other keys dropped (0.35.0)", async () => {
+  const { readWaiting } = await import("../web/src/lib/waiting.ts");
+  expect(readWaiting({ type: "waiting", count: 3, height: 400, html: "<b>" })).toEqual({ count: 3, height: 400 });
+  expect(readWaiting({ type: "waiting", count: 5000, height: 5 })).toEqual({ count: 999, height: 80 });
+  expect(readWaiting({ type: "waiting", count: -2, height: 99999 })).toEqual({ count: 0, height: 1200 });
+  expect(readWaiting({ type: "waiting", count: 1.5, height: "300" })).toBeNull();
+  expect(readWaiting({ type: "navigate", count: 1 })).toBeNull();
+  expect(readWaiting("waiting")).toBeNull();
+  expect(readWaiting(null)).toBeNull();
+});
+
+describe("an ask's card (0.35.0)", () => {
+  test("only https://<host>/b/<board>#<widget>/<item>, stored with the ask; refused with a default or deadline", () => {
+    const form = "card must be https://<host>/b/<board>#<widget>/<item> (letters, digits, . _ -)";
+    const ask = (card: string, extra: Record<string, unknown> = {}) => hub.askHuman(DEV1, { project: SHOP, human: "alice", question: "Merge?", options: ["yes", "no"], card, ...extra });
+    for (const bad of [
+      "http://boards.example/b/main#w/i", "https://u@boards.example/b/main#w/i", "https://boards.example:8443/b/main#w/i",
+      "https://boards.example/b/main", "https://boards.example/b/main#w", "https://boards.example/x/main#w/i",
+      "https://boards.example/b/main/more#w/i", "https://boards.example/b/main?x=1#w/i", "https://boards.example/b/ma in#w/i",
+      "https://boards.example/b/main#w/i/j", "javascript:alert(1)//b/x#w/i", "not a url",
+    ]) expect(refusal(() => ask(bad))).toBe(form);
+    expect(refusal(() => ask("https://boards.example/b/main#w/i", { default_answer: "yes", deadline_s: 60 }))).toContain("card cannot go with default_answer or deadline_s");
+    expect(refusal(() => ask("https://boards.example/b/main#w/i", { deadline_s: 60 }))).toContain("card cannot go with");
+    const r = ask("https://Boards.example:443/b/main#decisions/merge-1");
+    expect(hub.asks({ human: "alice" }).find((a) => a.id === r.ask_id)!.card).toBe("https://boards.example/b/main#decisions/merge-1");
+    // The push is the same as for any ask: buttons included.
+    expect(pushes.at(-1)!.actions).toBeGreaterThan(0);
+  });
+
+  test("0.35.0 migration: an asks table without card gains it, its asks kept", () => {
+    const path = join(tmpdir(), `axos-card-${process.pid}-${Date.now()}.db`);
+    try {
+      let db = openDb(path);
+      const h = new Hub(db, { now: () => t });
+      h.addHuman("alice");
+      const p = h.addProject("alice/shop");
+      h.addHumanToProject("alice", p);
+      const a = h.addAgent("alice", "dev", [p]);
+      const r = h.askHuman(a.id, { project: p, human: "alice", question: "kept?" });
+      db.exec("ALTER TABLE asks DROP COLUMN card");
+      db.close();
+      db = openDb(path);
+      expect(db.query("SELECT question, card FROM asks WHERE id = ?").get(r.ask_id)).toEqual({ question: "kept?", card: null });
+      db.close();
+    } finally {
+      for (const suffix of ["", "-wal", "-shm"]) rmSync(path + suffix, { force: true });
+    }
+  });
+});
