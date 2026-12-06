@@ -365,7 +365,7 @@ function stateFile(sessionId: string): string {
 
 // Quoting the human. A session may pass on what its human typed (send with quotes_human: true); the hub marks the
 // message quotes-human=<name>, and it stays the session's message with the session's trust. The check that the words
-// are really the human's happens here, on their machine: the prompt hook keeps the session's last prompts (24 hours, at
+// are really the human's happens here, on their machine: the prompt hook keeps the session's last prompts (6 hours, at
 // most 20, next to the config, readable by the user only; never sent to the hub), and such a send is forwarded only
 // when the body is a run of whole lines of one prompt and the summary, if given, one of its lines. This is an honesty
 // check against paraphrase, not proof: the session runs as the user and could write this file; that is why the hub
@@ -436,7 +436,7 @@ const NOT_HUMAN_WORDS = "Not sent: quotes_human means the body is what your huma
 // Whether the Claude Code process this hook runs under was started without the AXOS channel, so an idle session is
 // not woken by a message. null: no Claude Code process found among the ancestors (another client, or ps failed).
 // The command line of the claude process this plugin runs under, found by walking up the parents; null when not found.
-function claudeArgs(argsOf = (pid: number) => Bun.spawnSync(["ps", "-o", "ppid=,args=", "-p", String(pid)], { stderr: "ignore" }).stdout.toString()): string | null {
+function claudeArgs(argsOf = (pid: number) => Bun.spawnSync(["ps", "-ww", "-o", "ppid=,args=", "-p", String(pid)], { stderr: "ignore" }).stdout.toString()): string | null {
   let pid = process.ppid;
   for (let i = 0; i < 6 && pid > 1; i++) {
     const m = /^\s*(\d+)\s+(.*)$/s.exec(argsOf(pid).trim());
@@ -456,6 +456,13 @@ function wakeupOff(argsOf?: (pid: number) => string): boolean | null {
 // A headless run (claude -p / --print) is fed its prompt by a program, not typed by a person.
 export function headless(args: string | null): boolean {
   return args !== null && /(^|\s)(-p|--print)(\s|$)/.test(args);
+}
+// A prompt given on the command line that started the session (a background job's `claude --bg … <prompt>`, the wake-up's
+// resume with its nudge) was written by a program, not typed: the session's command line ends with it (security
+// re-read of 2026-12-06). Prompts typed later into the same session still count.
+export function launchPrompt(args: string | null, prompt: string): boolean {
+  const p = squeeze(prompt);
+  return args !== null && p.length > 0 && squeeze(args).replace(/^['"]|['"]$/g, "").endsWith(p);
 }
 
 // The person's outlet (config `outlet`): a command run with one JSON object on stdin when the roles the session holds
@@ -504,9 +511,9 @@ async function hook(kind: string): Promise<void> {
   if (input.agent_id && kind === "tool") return;
   const id = identity(input.session_id, input.cwd, input.session_title);
   // Only a person's prompts are recorded: a headless run (the owner tick, scripts) sets AXOS_NO_PROMPT_LOG.
-  if (kind === "prompt" && id && !id.quiet && id.project && typeof input.prompt === "string" && !process.env.AXOS_NO_PROMPT_LOG &&
-    !headless(claudeArgs())) {
-    recordPrompt(id.sessionId, input.prompt);
+  if (kind === "prompt" && id && !id.quiet && id.project && typeof input.prompt === "string" && !process.env.AXOS_NO_PROMPT_LOG) {
+    const args = claudeArgs();
+    if (!headless(args) && !launchPrompt(args, input.prompt)) recordPrompt(id.sessionId, input.prompt);
   }
   // A checkout connected on another machine of this person's (by its git remote): connected here too, said once.
   let adopted = "";

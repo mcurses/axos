@@ -79,6 +79,13 @@ describe("the plugin's check of a quoted human", () => {
     expect(plugin.headless("claude --prompt-file x")).toBe(false);
     expect(plugin.headless(null)).toBe(false);
   });
+  test("a prompt given on the command line that started the session is not typed (2026-12-06)", () => {
+    expect(plugin.launchPrompt("claude --bg --permission-mode auto Run the nightly check and report", "Run the nightly check and report")).toBe(true);
+    expect(plugin.launchPrompt("claude --bg --resume abc AXOS: a new message is waiting for you.", "AXOS: a new message is waiting for you.")).toBe(true);
+    expect(plugin.launchPrompt("claude --bg --resume abc AXOS: a new message is waiting for you.", "yes, ship it")).toBe(false);
+    expect(plugin.launchPrompt("claude --channels plugin:axos@axos", "yes")).toBe(false);
+    expect(plugin.launchPrompt(null, "yes")).toBe(false);
+  });
 
   test("prompts are kept per session, at most 20, readable by the user only; a future-dated line and a day-old file are dropped", () => {
     const sid = "abcd1234-0000-0000-0000-000000000000";
