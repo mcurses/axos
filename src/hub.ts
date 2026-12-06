@@ -1621,7 +1621,8 @@ export class Hub {
     });
   }
 
-  watchReady(agentId: string, targets: { project: string; role: string }[], graceMs: number): { role: string; waiting: number; oldest_s: number; needs_answer: boolean; holder: string }[] {
+  // when: the holder states the caller's start can act on (default all); a role in another state is not reported.
+  watchReady(agentId: string, targets: { project: string; role: string }[], graceMs: number, when?: Set<string>): { role: string; waiting: number; oldest_s: number; needs_answer: boolean; holder: string }[] {
     const t = this.now();
     const human = this.humanOf(agentId)!;
     const out: { role: string; waiting: number; oldest_s: number; needs_answer: boolean; holder: string }[] = [];
@@ -1636,6 +1637,7 @@ export class Hub {
       // Why nobody reads it, so the caller knows what a start can do: resume the holder (away), wait (out of its limit),
       // or know that a new session would need the holder's seat given back (cannot be woken).
       const why = !holder ? "vacant" : !this.isOnline(holder) ? "away" : this.dark(holder) ? "out of its limit" : "cannot be woken";
+      if (when && !when.has(why)) continue;
       out.push({ role: `${project}/${role}`, waiting: w.n, oldest_s: Math.round((t - w.oldest) / 1000), needs_answer: !!w.needs, holder: why });
     }
     return out;

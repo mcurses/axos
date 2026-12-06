@@ -1023,6 +1023,10 @@ describe("what counts as the human's word (2026-11-03 trust fix)", () => {
     hub.streamClosed(holder, true);
     hub.streamOpened(holder, false);
     expect(watch().map((x) => [x.waiting, x.holder])).toEqual([[1, "cannot be woken"]]);
+    // A filter on the holder state: a state the caller's start cannot act on does not end the watch.
+    const targets = hub.watchTargets(DEV3, ["alice/shop/desk"]);
+    expect(hub.watchReady(DEV3, targets, 0, new Set(["vacant", "away"]))).toEqual([]);
+    expect(hub.watchReady(DEV3, targets, 0, new Set(["cannot be woken"])).length).toBe(1);
     // Out of its usage limit: reported.
     hub.streamClosed(holder, false);
     hub.streamOpened(holder, true);

@@ -2100,6 +2100,14 @@ test("axos watch: waits for role mail nobody will read, prints counts only, exit
     const u = cli(tokens.dev3, "--role", "alice/shop/nosuch");
     expect(await u.exited).toBe(2);
     expect(cli(tokens.dev3).exited).resolves.toBe(2);
+    // --when: an unknown state is refused (exit 2); a filter that excludes the role's state keeps waiting.
+    const bad = cli(tokens.dev3, "--role", "alice/shop/night-desk", "--when", "asleep");
+    expect(await bad.exited).toBe(2);
+    expect(await new Response(bad.stderr).text()).toContain("when takes vacant, away, out-of-its-limit, cannot-be-woken");
+    const away = await (await fetch(`${base}/api/watch?role=alice/shop/night-desk&wait=0&grace=0&when=away`, { headers: { Authorization: `Bearer ${tokens.dev3}` } })).json() as { ready: unknown[] };
+    expect(away.ready).toEqual([]);
+    const vacant = await (await fetch(`${base}/api/watch?role=alice/shop/night-desk&wait=0&grace=0&when=vacant,away`, { headers: { Authorization: `Bearer ${tokens.dev3}` } })).json() as { ready: unknown[] };
+    expect(vacant.ready.length).toBe(1);
     // A watch does not make its machine count as present (security review 2026-12-06).
     const seen = () => (hub.db.query("SELECT last_seen FROM agents WHERE id = ?").get(otto.id) as { last_seen: number | null }).last_seen;
     hub.addHumanToProject("otto", SHOP);

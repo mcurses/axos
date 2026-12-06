@@ -720,8 +720,14 @@ export function makeFetch(hub: Hub) {
         watching.set(agent.id, (watching.get(agent.id) ?? 0) + 1);
         try {
           const targets = hub.watchTargets(agent.id, refs);
+          // ?when=vacant,away,…: only these holder states end the watch (hyphens for spaces); default all four.
+          const states = ["vacant", "away", "out of its limit", "cannot be woken"];
+          const asked = url.searchParams.get("when");
+          const when = asked === null ? undefined : new Set(asked.split(",").map((w) => w.trim().replace(/-/g, " ")).filter(Boolean));
+          const bad = when && [...when].find((w) => !states.includes(w));
+          if (when && (bad || !when.size)) return json({ error: `when takes ${states.map((x) => x.replace(/ /g, "-")).join(", ")}${bad ? `, not '${oneLine(bad, 40)}'` : ""}` }, 400);
           for (;;) {
-            const ready = hub.watchReady(agent.id, targets, grace);
+            const ready = hub.watchReady(agent.id, targets, grace, when);
             if (ready.length || Date.now() >= until || req.signal.aborted) return json(JSON.parse(hub.display(JSON.stringify({ ready }), { agent: agent.id })));
             await Bun.sleep(2000);
           }

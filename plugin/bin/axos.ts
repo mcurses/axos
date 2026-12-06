@@ -1775,7 +1775,7 @@ async function undeliveredCmd(args: string[]): Promise<void> {
 // --project. Never a sender, summary or body; it holds no role. Exit 2 on a refusal (unknown role, token); a dropped
 // connection is retried, so a sleeping machine or a hub restart does not end the watch.
 async function watchCmd(args: string[]): Promise<void> {
-  const usage = "usage: axos watch --role <owner>/<project>/<role> [--role …] [--project <project>] [--grace <minutes>]";
+  const usage = "usage: axos watch --role <owner>/<project>/<role> [--role …] [--project <project>] [--grace <minutes>] [--when vacant,away,out-of-its-limit,cannot-be-woken]";
   const values = (k: string) => args.flatMap((a, i) => (a === k && args[i + 1] !== undefined ? [args[i + 1]!] : []));
   const project = values("--project")[0];
   const roles = values("--role").map((r) => (r.includes("/") || !project ? r : `${project}/${r}`));
@@ -1783,7 +1783,8 @@ async function watchCmd(args: string[]): Promise<void> {
   const grace = graceArg === undefined ? 2 : Number(graceArg);
   if (!roles.length || !Number.isFinite(grace) || grace < 0) { console.error(usage); process.exit(2); }
   const { c, t } = setUp();
-  const q = new URLSearchParams([...roles.map((r) => ["role", r] as [string, string]), ["grace", String(Math.round(grace * 60))], ["wait", "50"]]);
+  const when = values("--when")[0];
+  const q = new URLSearchParams([...roles.map((r) => ["role", r] as [string, string]), ["grace", String(Math.round(grace * 60))], ["wait", "50"], ...(when ? [["when", when] as [string, string]] : [])]);
   let pause = 2_000;
   for (;;) {
     let res: Response;
@@ -1864,14 +1865,16 @@ const HELP: Record<string, string> = {
   undelivered: `axos undelivered [--since <ISO date, e.g. 2026-11-07T09:30:00+01:00>] [--json]
   The operator's: every message that reached no reader (not shown within an hour and not handled, or expired unread),
   with its cause; who sent it, to whom, when (--json has the send times). Never what it said. At most the last 30 days.`,
-  watch: `axos watch --role <owner>/<project>/<role> [--role …] [--project <project>] [--grace <minutes>]
+  watch: `axos watch --role <owner>/<project>/<role> [--role …] [--project <project>] [--grace <minutes>] [--when <states>]
   Waits until a role of yours has mail that nobody will read unless a session is started for it: the role is vacant,
   or its holder is away, out of its limit or cannot be woken; the oldest such message older than the grace (default 2
   minutes). Then prints one JSON line (each role, how many wait, the oldest's age, whether one asks for an answer, and
   why nobody reads it: vacant, away, out of its limit, cannot be woken) and
   exits 0, for a supervisor that starts the role's session. Never who sent it or what it says; it holds no role.
   Your own roles only: <role> may be main for your main seat; a role another person's session holds is never reported.
-  The same mail is reported again until a session has been shown it, so a supervisor pauses between starts.`,
+  The same mail is reported again until a session has been shown it, so a supervisor pauses between starts.
+  --when vacant,away (any of vacant, away, out-of-its-limit, cannot-be-woken; default all four): only these states end
+  the watch, so the exit code alone says the start can do something; e.g. a job that resumes the holder takes away.`,
   "claude-bell": `axos claude-bell --session <Claude session id> [--project <p>] [--claude <path>]
   Wakes a Claude Code session started with claude --bg when mail comes for it (it has no other way to hear it while idle).`,
   "codex-bell": `axos codex-bell --thread <Codex session> [--session <id>] [--project <p>]
