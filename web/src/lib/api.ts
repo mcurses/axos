@@ -36,9 +36,10 @@ export interface WhoEntry {
 }
 
 // A page group of the person's own: a name over some of their projects (by name, in order). It only orders this page.
-export interface Group { id: string; name: string; members: string[] }
+// by_command: projects a group command placed (the machine it ran on), not yet confirmed on this page.
+export interface Group { id: string; name: string; members: string[]; by_command?: { id: string; project: string; by: string }[] }
 // A board view of the person's own: another tool's page framed on theirs. framed: its origin is still allowed.
-export interface Slot { id: number; address: string; template: string | null; origin: string; group: string | null; framed: boolean }
+export interface Slot { id: number; address: string; template: string | null; origin: string; group: string | null; framed: boolean; takes_commands?: boolean }
 
 export interface State { human: string; me: Me; people: Person[]; invites: Invite[]; pending: Pending[]; push: { key: string | null; devices: { label: string; created_at: number; last_ok: number | null }[] }; now: number; types: string[]; asks: Ask[]; inbox: InboxMessage[]; sent: SentMessage[]; projects: Project[]; open_roles: OpenRole[]; who?: WhoEntry[]; groups?: Group[]; slots?: Slot[] }
 
@@ -57,7 +58,7 @@ export async function loadState(): Promise<State> {
   return res.json();
 }
 
-export async function post(action: "answer" | "ack" | "send" | "push/subscribe" | "push/unsubscribe" | "invite" | "invite/withdraw" | "invite/dismiss" | "login-link" | "login/remove" | "logout-all" | "machine/revoke" | "password" | "invite/decide" | "project/new" | "project/share" | "project/link" | "project/leave" | "project/remove" | "project/unlink" | "project/repo" | "entry" | "entry/refuse" | "group/new" | "group/rename" | "group/delete" | "group/order" | "group/place" | "slot/add" | "slot/remove" | "slot/move", body: Record<string, unknown>): Promise<unknown> {
+export async function post(action: "answer" | "ack" | "send" | "push/subscribe" | "push/unsubscribe" | "invite" | "invite/withdraw" | "invite/dismiss" | "login-link" | "login/remove" | "logout-all" | "machine/revoke" | "password" | "invite/decide" | "project/new" | "project/share" | "project/link" | "project/leave" | "project/remove" | "project/unlink" | "project/repo" | "entry" | "entry/refuse" | "group/new" | "group/rename" | "group/delete" | "group/order" | "group/place" | "slot/add" | "slot/remove" | "slot/move" | "slot/commands" | "group/confirm", body: Record<string, unknown>): Promise<unknown> {
   const res = await fetch(`/ui/api/${action}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
   const out = (await res.json().catch(() => ({}))) as { error?: string };
   if (!res.ok) throw new Error(out.error ?? `the hub answered ${res.status}`);

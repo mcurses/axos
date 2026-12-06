@@ -192,3 +192,28 @@ describe("hooks inside a subagent", () => {
     expect(await run({ session_id: sid, cwd: d })).toContain("unreachable");
   });
 });
+
+test("no dialog nobody sees: the window setting and the refusal", () => {
+  expect(plugin.dialogWindow({})).toBe(10);
+  expect(plugin.dialogWindow({ dialog_window_min: 0 })).toBe(0);
+  expect(plugin.dialogWindow({ dialog_window_min: 30 })).toBe(30);
+  for (const bad of [-1, 1441, 2.5, "0", null, true]) expect(plugin.dialogWindow({ dialog_window_min: bad })).toBe(10);
+  const now = 10_000_000;
+  const base = { window: 10, now, person: "alice", unreachable: false };
+  // The main seat's holder, an older hub (no field), an unreachable hub, or the setting at 0: the dialog opens.
+  expect(plugin.dialogRefusal({ ...base, main: "self", lastTyped: null })).toBeNull();
+  expect(plugin.dialogRefusal({ ...base, main: undefined, lastTyped: null })).toBeNull();
+  expect(plugin.dialogRefusal({ ...base, main: "other", unreachable: true, lastTyped: null })).toBeNull();
+  expect(plugin.dialogRefusal({ ...base, window: 0, main: "other", lastTyped: null })).toBeNull();
+  // Typed within the window: opens.
+  expect(plugin.dialogRefusal({ ...base, main: "other", lastTyped: now - 9 * 60_000 })).toBeNull();
+  // Not typed lately: refused, pointing to role:main only when another live session holds it, never to claiming it.
+  const other = plugin.dialogRefusal({ ...base, main: "other", lastTyped: now - 25 * 60_000 })!;
+  expect(other).toContain("alice has not typed in this session for 25 min");
+  expect(other).toContain("role:main");
+  expect(other).toEndWith("carry on with what does not depend on the answer.");
+  const none = plugin.dialogRefusal({ ...base, main: "none", lastTyped: null })!;
+  expect(none).not.toContain("role:main");
+  expect(none).toContain("ask_human");
+  for (const r of [other, none]) expect(r).not.toMatch(/claim/i);
+});

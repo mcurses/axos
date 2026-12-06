@@ -67,11 +67,16 @@ function esc(s: string): string {
 
 // A POST from another site is refused. The Origin header may be absent (older clients), a URL, or the word "null"
 // (a page sent without a referrer); only a URL whose host is ours passes, anything else is "bad origin".
-function sameOrigin(req: Request): boolean {
+// strict (the page's writes): a request with neither Origin nor Sec-Fetch-Site is refused too. The page's own posts carry
+// both; a program holding a login has no business writing as the person (security read 2026-12-06 of the
+// command-placed groups, finding 1). Logins stay open to such programs: a read-only one logs in the same way.
+function sameOrigin(req: Request, strict = false): boolean {
   const origin = req.headers.get("origin");
-  // No Origin: a browser still says where the request came from in Sec-Fetch-Site; anything but our own origin (or a
-  // typed address) is refused. A client that sends neither is not a browser another site could drive.
-  if (!origin) { const site = req.headers.get("sec-fetch-site"); return !site || site === "same-origin" || site === "none"; }
+  // No Origin: a browser still says where the request came from in Sec-Fetch-Site; anything but our own origin (or, for
+  // a login, a typed address) is refused. A client that sends neither is not a browser another site could drive. Strict
+  // (the page's writes) keeps out other sites' pages, not programs: a program can send any header. What keeps a session
+  // out of the page's writes is that it cannot get a full login (re-read 2026-12-06, N1).
+  if (!origin) { const site = req.headers.get("sec-fetch-site"); return (!strict && (!site || site === "none")) || site === "same-origin"; }
   const host = req.headers.get("x-forwarded-host") ?? req.headers.get("host");
   if (!host) return true;
   try { return new URL(origin).host === host; } catch { return false; }
@@ -224,7 +229,7 @@ async function page(hub: Hub, req: Request, url: URL): Promise<Response> {
     }
     if (req.method !== "POST") return json({ error: "not found" }, 404);
     // SameSite=Strict already keeps other sites out; JSON only and the Origin check are further locks.
-    if (!sameOrigin(req)) return json({ error: "bad origin" }, 403);
+    if (!sameOrigin(req, true)) return json({ error: "bad origin" }, 403);
     if (!(req.headers.get("content-type") ?? "").startsWith("application/json")) return json({ error: "send JSON" }, 415);
     const b = (await req.json().catch(() => ({}))) as Record<string, unknown>;
     const str = (k: string) => (typeof b[k] === "string" ? (b[k] as string) : "");
@@ -316,6 +321,13 @@ async function page(hub: Hub, req: Request, url: URL): Promise<Response> {
         return json({ ok: true });
       } else if (url.pathname === "/ui/api/group/place") {
         hub.placeProject(human, pid(str("project")), str("group") || null, typeof b.index === "number" ? b.index : undefined);
+        return json({ ok: true });
+      } else if (url.pathname === "/ui/api/group/confirm") {
+        // Only here, as the person on the page: projects a command placed join the group's following views.
+        if (!Array.isArray(b.projects)) return json({ error: "reload the page: say which projects you confirm" }, 400);
+        return json({ confirmed: hub.confirmPlaced(human, str("group"), b.projects.filter((p): p is string => typeof p === "string")) });
+      } else if (url.pathname === "/ui/api/slot/commands") {
+        hub.slotTakesCommands(human, Number(b.id), b.on === true);
         return json({ ok: true });
       } else if (url.pathname === "/ui/api/slot/add") {
         // A board view is made only here: a same-origin post from the page (checked above), never from a link.
@@ -452,7 +464,9 @@ function state(hub: Hub, human: string, mark = true) {
   const who = hub.entriesOf(human).map((e) => ({ ...e, proposed_by: e.proposed_by ? hub.label(e.proposed_by) : null,
     passed: ((x) => ({ week: x.week, last: x.last && { ...x.last, from: hub.projectName(x.last.from) ?? x.last.from } }))(hub.passOnsTo(human, e.project, e.role)) }));
   // The person's page groups: they order and fold this page (and their sidebar, through the group commands), nothing else.
-  const groups = hub.pageGroups(human).map((g) => ({ ...g, members: g.members.map((m) => hub.projectName(m) ?? m) }));
+  const placed = hub.commandPlaced(human);
+  const groups = hub.pageGroups(human).map((g) => ({ ...g, members: g.members.map((m) => hub.projectName(m) ?? m),
+    by_command: placed.filter((x) => x.group === g.id).map((x) => ({ id: x.project, project: hub.projectName(x.project) ?? x.project, by: x.by })) }));
   // Board views: only the ones the page may frame (their origin still allowed); the rest listed so they can be removed.
   const allowed = new Set(hub.slotOrigins(human));
   const slots = hub.pageSlots(human).map((x) => ({ ...x, framed: allowed.has(x.origin) }));

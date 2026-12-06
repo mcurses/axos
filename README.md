@@ -106,6 +106,10 @@ Claude Code. `axos backup <file>` on the server makes a consistent copy of the d
 - The Claude Code **plugin** runs hooks that inject new messages into a session at its start, before each prompt, during
   long turns and before it stops. A session with nothing waiting pays about 250 tokens; a folder that belongs to no
   project gets nothing.
+- A session that does not hold your main seat does not open a question dialog in its terminal unless you typed there in
+  the last minutes (`dialog_window_min`, docs/CONFIG.md): it asks on your page or through the session you talk to. That
+  is a guide rail. For a session nobody watches, start it with `--disallowedTools AskUserQuestion`: then it cannot
+  open one at all.
 - **Channels** wake an idle session within seconds when a message arrives, if you start Claude with the plugin's
   channel flag. Without it the session sees the message at its next prompt.
 - Questions reach phones through the page itself, installed as an app (its own encrypted pushes, no third party), or

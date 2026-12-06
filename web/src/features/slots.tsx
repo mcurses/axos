@@ -12,6 +12,8 @@ import { toast } from "sonner";
 // that count stays in this page (never sent to the hub, a push or the badge).
 
 const START_H = 240;
+// The mark the 0.37.0 migration gives projects of a followed group placed before the check existed (no machine is named so).
+const EARLIER = "(earlier)";
 const PER_SECOND = 10;
 
 function SlotFrame({ slot, onCount }: { slot: Slot; onCount: (id: number, count: number) => void }) {
@@ -98,13 +100,33 @@ export function SlotSettings({ slots, groups, onChange }: { slots: Slot[]; group
       {groups.map((g) => <option key={g.id} value={g.id}>{g.name}</option>)}
     </select>
   );
+  // Projects a command placed in a group that a view follows: one line per such group while any wait for the person.
+  const waiting = groups.map((g) => ({ g, placed: g.by_command ?? [], views: slots.filter((s) => s.template && s.group === g.id) }))
+    .filter((x) => x.placed.length && x.views.length);
   return (
+    <>
+    {waiting.map(({ g, placed, views }) => {
+      const held = views.some((v) => !v.takes_commands);
+      // The machine's name is the sessions' to choose: said as a machine's, never as the page's or the phone's own.
+      const names = placed.map((x) => `${x.project} (${x.by === EARLIER ? "placed before this check" : `by command on machine \u201c${x.by}\u201d`})`).join(", ");
+      return (
+        <div key={g.id} className="panel flex flex-wrap items-center gap-2 text-sm" data-placed-group={g.id}>
+          <span className="min-w-0 flex-1">
+            {held
+              ? `${placed.length} in ${g.name} not yet in its board views: ${names}.`
+              : `${placed.length} in ${g.name} shown in its board views without your tap: ${names}.`}
+          </span>
+          <Button size="sm" variant={held ? "default" : "ghost"} onClick={() => void act("group/confirm", { group: g.id, projects: placed.map((x) => x.id) }, onChange, held ? "Shown in your board views." : "Noted.")}>{held ? "Show in views" : "OK"}</Button>
+        </div>
+      );
+    })}
     <details className="panel">
       <summary className="eyebrow cursor-pointer list-none select-none">Board views<span className="ml-2 font-normal normal-case tracking-normal">{slots.length} of 4</span></summary>
       <div className="mt-3 flex flex-col gap-2 text-sm">
         <p className="text-muted-foreground text-xs">A page of another tool shown in your Inbox, framed by AXOS. Only addresses on sites the hub's operator allowed.</p>
         <ul className="text-muted-foreground list-disc pl-4 text-xs">
-          <li>To have a view follow a group, put <code>{"{projects}"}</code> in its address and pick the group: AXOS writes the names of the group's projects there each time the page loads (whichever projects you or your sessions put in the group), so the other tool sees those names but never the group's.</li>
+          <li>To have a view follow a group, put <code>{"{projects}"}</code> in its address and pick the group: AXOS writes the names of the group's projects there each time the page loads, so the other tool sees those names but never the group's.</li>
+          <li>A project put in a group from this page shows in its views at once. One put there by command (your sidebar's <code>axos group set</code>, which any session of yours on that machine can call too) waits until you tap "Show in views" here, unless the view takes commands.</li>
           <li>Without <code>{"{projects}"}</code>, the view shows exactly the address you typed, wherever you put it.</li>
           <li>Views show on the Inbox only, and what they count is not on your phone's badge.</li>
         </ul>
@@ -112,6 +134,12 @@ export function SlotSettings({ slots, groups, onChange }: { slots: Slot[]; group
           <div key={s.id} className="flex flex-wrap items-center gap-2">
             <code className="min-w-0 flex-1 truncate text-xs" title={s.address}>{s.template ?? s.address}</code>
             {s.template && <span className="text-xs text-muted-foreground">follows its group</span>}
+            {s.template && (
+              <label className="flex items-center gap-1 text-xs text-muted-foreground" title="With this on, any session of yours on a machine with the group commands decides which project names this view's site is told.">
+                <input type="checkbox" checked={!!s.takes_commands} onChange={(e) => void act("slot/commands", { id: s.id, on: e.target.checked }, onChange)} />
+                take projects added by command without asking
+              </label>
+            )}
             {!s.framed && <span className="text-xs text-muted-foreground">not shown: its site is no longer allowed</span>}
             {pick(s.group ?? "", (v) => void act("slot/move", { id: s.id, group: v || null }, onChange))}
             <Button size="icon" variant="ghost" className="size-7" title="Remove this view" onClick={() => void act("slot/remove", { id: s.id }, onChange, "View removed.")}><XIcon /></Button>
@@ -124,8 +152,10 @@ export function SlotSettings({ slots, groups, onChange }: { slots: Slot[]; group
             <Button size="sm" type="submit" disabled={!address.trim()}><PlusIcon /> Add</Button>
           </form>
         )}
+        {slots.some((s) => s.takes_commands) && <p className="text-muted-foreground text-xs">A view that takes projects added by command: any session of yours on a machine with the group commands can decide which project names its site is told.</p>}
       </div>
     </details>
+    </>
   );
 }
 

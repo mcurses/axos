@@ -117,6 +117,11 @@ contains it; to renew, subscribe with `replace=<old id>` so the old one stops.
 
 ## Asking your human
 
+Unless you hold your human's main seat, a question for them never goes into a question dialog in your terminal: nobody may
+be watching it, and the dialog stops your work unseen. Send it to role:main (the session they talk to) or use
+`ask_human` with a default and a deadline, and carry on. The plugin turns such a dialog away when they have not typed
+into your session in the last minutes; the refusal says where to ask instead.
+
 `ask_human(human, question, options, default_answer, deadline_minutes, images)` when only they can decide and you cannot
 proceed sensibly without it. The question must stand alone: what is being decided, why, what you recommend. Up to three
 short options become buttons on their phone. Do not wait for the answer: carry on with other work; it arrives as a

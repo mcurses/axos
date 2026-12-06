@@ -309,6 +309,7 @@ CREATE TABLE IF NOT EXISTS page_group_members (
   human      TEXT NOT NULL,
   project    TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
   position   INTEGER NOT NULL,
+  added_by   TEXT,                            -- 0.37.0: the machine whose command placed it, until the person confirms it on the page
   PRIMARY KEY (human, project)
 );
 CREATE INDEX IF NOT EXISTS page_group_members_grp ON page_group_members(grp, position);
@@ -319,7 +320,8 @@ CREATE TABLE IF NOT EXISTS page_slots (
   human      TEXT NOT NULL REFERENCES humans(name) ON DELETE CASCADE,
   address    TEXT NOT NULL,
   grp        TEXT REFERENCES page_groups(id) ON DELETE SET NULL,
-  created_at INTEGER NOT NULL
+  created_at INTEGER NOT NULL,
+  take_cmd   INTEGER NOT NULL DEFAULT 0        -- 0.37.0: a following view takes projects placed by command without the person's confirming
 );
 CREATE TABLE IF NOT EXISTS kv (
   k             TEXT PRIMARY KEY,
@@ -333,6 +335,7 @@ CREATE TABLE IF NOT EXISTS events (
   project       TEXT,
   data_json     TEXT NOT NULL DEFAULT '{}'
 );
+CREATE INDEX IF NOT EXISTS events_actor ON events(actor, kind, at);   -- 0.38.0: a session's own refusals, read on every one
 `;
 
 export function openDb(path: string): Database {
@@ -420,6 +423,15 @@ function migrate(db: Database): void {
   column("messages", "deliver_at", "INTEGER");
   column("messages", "scheduled_json", "TEXT");
   column("messages", "scheduled_at", "INTEGER");
+  // 0.37.0: a group that a view followed before the check existed may hold projects a command put there; they wait for
+  // the person's tap like any other (security read 2026-12-06 of the command-placed groups, finding 5).
+  const marked = (db.query("PRAGMA table_info(page_group_members)").all() as { name: string }[]);
+  if (marked.length && !marked.some((c) => c.name === "added_by")) {
+    column("page_group_members", "added_by", "TEXT");
+    db.exec(`UPDATE page_group_members SET added_by = '(earlier)' WHERE grp IN (SELECT grp FROM page_slots WHERE grp IS NOT NULL
+      AND (address LIKE '%{projects}%' OR lower(address) LIKE '%7bprojects%7d%'))`);
+  }
+  column("page_slots", "take_cmd", "INTEGER NOT NULL DEFAULT 0");
   // 0.24.26: the one main seat per project of 0.24.24 becomes one per person (main.<human>); a held one goes to its
   // holder's person, its mail with it; a vacant one goes (the next session of each person takes theirs).
   const hasRoles = !!db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'roles'").get();

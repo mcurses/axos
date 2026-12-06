@@ -279,7 +279,7 @@ test("the human page: key login, the state document, answering an ask; the app s
   const spare = hub.addAgent("alice", "spare", [SHOP]);
   const st = await (await fetch(`${base}/ui/api/state?peek=1`, { headers: { cookie } })).json() as { me: { machines: { name: string }[] } };
   expect(st.me.machines.map((m) => m.name)).toContain("spare");
-  expect((await fetch(`${base}/ui/api/machine/revoke`, { method: "POST", body: JSON.stringify({ name: "spare" }), headers: { cookie, "Content-Type": "application/json" } })).status).toBe(200);
+  expect((await fetch(`${base}/ui/api/machine/revoke`, { method: "POST", body: JSON.stringify({ name: "spare" }), headers: { cookie, "Content-Type": "application/json", "sec-fetch-site": "same-origin" } })).status).toBe(200);
   expect(hub.authenticateAgent(spare.token)).toBeNull();
   // A read-only login (a program's): it reads the state, marks nothing as shown, and may do nothing else.
   const ro = await fetch(`${base}/ui/login/${hub.createLoginLink("alice", 600, { readOnly: true }).token}`, { method: "POST", redirect: "manual", headers: { "user-agent": "axos vinea-bridge" } });
@@ -288,7 +288,7 @@ test("the human page: key login, the state document, answering an ask; the app s
   expect(roState.inbox.map((m) => m.id)).toContain(forPage);
   expect(hub.receipts(forPage)[0]!.shown_at).toBeNull();
   for (const route of ["answer", "ack", "send", "login-link", "password", "machine/revoke"]) {
-    const res = await fetch(`${base}/ui/api/${route}`, { method: "POST", body: "{}", headers: { cookie: roCookie, "Content-Type": "application/json" } });
+    const res = await fetch(`${base}/ui/api/${route}`, { method: "POST", body: "{}", headers: { cookie: roCookie, "Content-Type": "application/json", "sec-fetch-site": "same-origin" } });
     expect([route, res.status]).toEqual([route, 403]);
   }
   // Such a program logs in with a link of the person's and is listed under its own name in their logins.
@@ -310,7 +310,7 @@ test("the human page: key login, the state document, answering an ask; the app s
   expect(state.projects.map((p) => p.id)).toContain("alice/shop");
   // A seat's conversation: a line written on a phone carries the hint; the route shows the person's own threads only.
   hub.defineRole(SHOP, "page-desk", "answers the page");
-  const pageSend = await fetch(`${base}/ui/api/send`, { method: "POST", body: JSON.stringify({ project: "alice/shop", to: "role:page-desk", type: "request", summary: "status?", device: "phone" }), headers: { cookie, "Content-Type": "application/json" } });
+  const pageSend = await fetch(`${base}/ui/api/send`, { method: "POST", body: JSON.stringify({ project: "alice/shop", to: "role:page-desk", type: "request", summary: "status?", device: "phone" }), headers: { cookie, "Content-Type": "application/json", "sec-fetch-site": "same-origin" } });
   const line = (await pageSend.json() as { id: number }).id;
   expect(hub.getMessage(line)!.from_device).toBe("phone");
   const talk = await (await fetch(`${base}/ui/api/conversation?project=alice/shop&role=page-desk`, { headers: { cookie } })).json() as { messages: { id: number; mine: boolean; read: boolean; from_device: string }[] };
@@ -318,10 +318,10 @@ test("the human page: key login, the state document, answering an ask; the app s
   const outside = await fetch(`${base}/ui/api/conversation?project=nobody/secret&role=desk`, { headers: { cookie } });
   expect([outside.status, await outside.json()]).toEqual([404, { error: "no role 'desk' in a project of yours" }]);
   const answer = (body: unknown, headers: Record<string, string> = {}) =>
-    fetch(`${base}/ui/api/answer`, { method: "POST", body: JSON.stringify(body), headers: { cookie, "Content-Type": "application/json", ...headers } });
+    fetch(`${base}/ui/api/answer`, { method: "POST", body: JSON.stringify(body), headers: { cookie, "Content-Type": "application/json", "sec-fetch-site": "same-origin", ...headers } });
   // Another site's page, or a form post, cannot answer.
   expect((await answer({ ask: ask.ask_id, answer: "merge" }, { origin: "https://evil.example" })).status).toBe(403);
-  expect((await fetch(`${base}/ui/api/answer`, { method: "POST", body: new URLSearchParams({ ask: String(ask.ask_id), answer: "merge" }), headers: { cookie } })).status).toBe(415);
+  expect((await fetch(`${base}/ui/api/answer`, { method: "POST", body: new URLSearchParams({ ask: String(ask.ask_id), answer: "merge" }), headers: { cookie, "sec-fetch-site": "same-origin" } })).status).toBe(415);
   expect((await answer({ ask: ask.ask_id, answer: "merge" })).status).toBe(200);
   expect(hub.asks({ human: "alice" }).find((a) => a.id === ask.ask_id)!.answer).toBe("merge");
   expect(await (await answer({ ask: ask.ask_id, answer: "wait" })).json()).toEqual({ error: expect.stringContaining("already answered") });
@@ -361,7 +361,15 @@ test("the plugin's hooks: start orients in a few lines, check shows new messages
   const sid = "aaaaaaaa-1111-2222-3333-444444444444";
   const start = await hook(sid, "shop-zz", { event: "start", roles: [{ role: "frontend-coordinator", reason: "roles/claims names this session", description: "runs the frontend lane" }] });
   expect(start.context).toContain("shop-zz (alice/dev3#aaaaaaaa) in project alice/shop, holding the role frontend-coordinator");
-  expect(start.context.split("\n\n")[0]!.split("\n").length).toBe(2); // the orientation; waiting messages follow it
+  expect(start.context.split("\n\n")[0]!.split("\n").length).toBe(3); // the orientation; waiting messages follow it
+  // Not the main seat's holder: told where a decision only its person can make goes (no-dialog design, 1a).
+  expect(start.context).toContain("onto their page as an ask with a default and a deadline (ask_human). It never goes into a question dialog in this terminal");
+  expect((start as { main?: string }).main).toBe("other"); // an earlier session of alice's holds it
+  // A refused dialog is counted in the connection's project, once a minute at most, with no text.
+  await hook(sid, "shop-zz", { event: "refused" });
+  await hook(sid, "shop-zz", { event: "refused" });
+  const tally = hub.health(0).dialogs_refused;
+  expect(tally).toEqual([{ project: "alice/shop", refused: 1, main_after: 0 }]);
   expect((await hook(sid, "shop-zz", { event: "check" })).context).toBe("");
 
   const dev1 = await connect(tokens.dev1!);
@@ -1575,14 +1583,14 @@ test("the page registers this device for pushes; the manifest and the service wo
   const login = await fetch(`${base}/ui?key=${uiKey}`, { redirect: "manual" });
   const cookie = login.headers.get("set-cookie")!.split(";")[0]!;
   const post = (path: string, body: unknown, headers: Record<string, string> = {}) =>
-    fetch(`${base}/ui/api/${path}`, { method: "POST", body: JSON.stringify(body), headers: { cookie, "Content-Type": "application/json", ...headers } });
+    fetch(`${base}/ui/api/${path}`, { method: "POST", body: JSON.stringify(body), headers: { cookie, "Content-Type": "application/json", "sec-fetch-site": "same-origin", ...headers } });
   const state = JSON.parse(await (await fetch(`${base}/ui/api/state`, { headers: { cookie } })).text()) as { push: { key: string | null; devices: unknown[] } };
   expect(typeof state.push.key).toBe("string");
   expect(state.push.devices).toEqual([]);
   const subscription = { endpoint: "https://web.push.apple.com/QW", keys: { p256dh: "B".repeat(87), auth: "a".repeat(22) }, expirationTime: null };
   expect(await (await post("push/subscribe", { subscription, label: "iPhone, home screen" })).json()).toEqual({ added: true });
   expect((await post("push/subscribe", { subscription: { endpoint: "http://plain.example/x", keys: subscription.keys } })).status).toBe(400);
-  expect((await fetch(`${base}/ui/api/push/subscribe`, { method: "POST", body: JSON.stringify({ subscription }), headers: { "Content-Type": "application/json" } })).status).toBe(401);
+  expect((await fetch(`${base}/ui/api/push/subscribe`, { method: "POST", body: JSON.stringify({ subscription }), headers: { "Content-Type": "application/json", "sec-fetch-site": "same-origin" } })).status).toBe(401);
   expect(hub.pushDevices("alice").map((d) => d.label)).toEqual(["iPhone, home screen"]);
   const r = hub.askHuman(ids.dev1!, { project: SHOP, human: "alice", question: "Push this?", options: ["yes"] });
   await Bun.sleep(0);
@@ -1612,7 +1620,7 @@ test("an invite that carries the work: the page and the script say the project a
   const login = await fetch(`${base}/ui?key=${uiKey}`, { redirect: "manual" });
   const cookie = login.headers.get("set-cookie")!.split(";")[0]!;
   const post = (path: string, body: unknown, c = cookie) =>
-    fetch(`${base}/ui/api/${path}`, { method: "POST", body: JSON.stringify(body), headers: { cookie: c, "Content-Type": "application/json" } });
+    fetch(`${base}/ui/api/${path}`, { method: "POST", body: JSON.stringify(body), headers: { cookie: c, "Content-Type": "application/json", "sec-fetch-site": "same-origin" } });
   hub.setOperator("alice", true);
   const made = await (await post("project/new", { name: "workshop", brief: "The shared tools.", repo: "https://me:secret@github.com/alice/workshop.git" })).json() as { id: string; name: string; error?: string };
   expect(made.error).toBeUndefined();
@@ -1753,7 +1761,7 @@ test("the second person's path: invite from the page, the setup script, the one-
   const login = await fetch(`${base}/ui?key=${uiKey}`, { redirect: "manual" });
   const cookie = login.headers.get("set-cookie")!.split(";")[0]!;
   const post = (path: string, body: unknown) =>
-    fetch(`${base}/ui/api/${path}`, { method: "POST", body: JSON.stringify(body), headers: { cookie, "Content-Type": "application/json" } });
+    fetch(`${base}/ui/api/${path}`, { method: "POST", body: JSON.stringify(body), headers: { cookie, "Content-Type": "application/json", "sec-fetch-site": "same-origin" } });
   // Not the operator yet: the page refuses; then alice is.
   expect((await post("invite", { name: "ben" })).status).toBe(400);
   hub.setOperator("alice", true);
@@ -1862,7 +1870,7 @@ test("the second person's path: invite from the page, the setup script, the one-
 test("the login form: a password set on the page logs a device in; a cross-site post and a wrong password are refused", async () => {
   const login = await fetch(`${base}/ui?key=${uiKey}`, { redirect: "manual" });
   const cookie = login.headers.get("set-cookie")!.split(";")[0]!;
-  expect((await fetch(`${base}/ui/api/password`, { method: "POST", body: JSON.stringify({ password: "a long enough password" }), headers: { cookie, "Content-Type": "application/json" } })).status).toBe(200);
+  expect((await fetch(`${base}/ui/api/password`, { method: "POST", body: JSON.stringify({ password: "a long enough password" }), headers: { cookie, "Content-Type": "application/json", "sec-fetch-site": "same-origin" } })).status).toBe(200);
   const form = (body: unknown, headers: Record<string, string> = {}) => fetch(`${base}/ui/login`, { method: "POST", body: JSON.stringify(body), headers: { "Content-Type": "application/json", ...headers } });
   expect((await form({ name: "alice", password: "a long enough password" }, { origin: "https://evil.example" })).status).toBe(403);
   expect((await form({ name: "alice", password: "not it" })).status).toBe(401);
@@ -1873,7 +1881,7 @@ test("the login form: a password set on the page logs a device in; a cross-site 
   expect(state.human).toBe("alice");
   expect(state.me.password).toBe(true);
   // Over HTTP, a change without the current password is refused (a stolen logged-in device cannot take over); with it, it goes.
-  const change = (body: unknown) => fetch(`${base}/ui/api/password`, { method: "POST", body: JSON.stringify(body), headers: { cookie: fresh, "Content-Type": "application/json" } });
+  const change = (body: unknown) => fetch(`${base}/ui/api/password`, { method: "POST", body: JSON.stringify(body), headers: { cookie: fresh, "Content-Type": "application/json", "sec-fetch-site": "same-origin" } });
   expect((await change({ password: "a thief's new password" })).status).toBe(400);
   expect((await change({ password: "a thief's new password", current: "wrong" })).status).toBe(400);
   expect((await change({ password: "the owner's new password", current: "a long enough password" })).status).toBe(200);
@@ -1884,7 +1892,7 @@ test("share and link from the page: the asked person joins or links on theirs, t
   const login = await fetch(`${base}/ui?key=${uiKey}`, { redirect: "manual" });
   const alice = login.headers.get("set-cookie")!.split(";")[0]!;
   const as = (cookie: string) => (path: string, body: unknown) =>
-    fetch(`${base}/ui/api/${path}`, { method: "POST", body: JSON.stringify(body), headers: { cookie, "Content-Type": "application/json" } });
+    fetch(`${base}/ui/api/${path}`, { method: "POST", body: JSON.stringify(body), headers: { cookie, "Content-Type": "application/json", "sec-fetch-site": "same-origin" } });
   const A = as(alice);
   // ben joins through alice's invite and logs in by link; the two know each other through their pair.
   hub.setOperator("alice", true);
@@ -2211,7 +2219,7 @@ test("mark all as read acks every update of the person's own mailbox, leaves ope
   const theirs = hub.send(from, { project: P, to: ["human:noa"], type: "note", summary: "for noa" }).id;
   const ask = hub.askHuman(agent, { project: P, human: "mar", question: "Keep it?", options: ["yes", "no"] });
   const marCookie = `axos_ui=${encodeURIComponent(marKey)}`;
-  const res = await fetch(`${base}/ui/api/ack`, { method: "POST", body: JSON.stringify({ all: true }), headers: { cookie: marCookie, "Content-Type": "application/json" } });
+  const res = await fetch(`${base}/ui/api/ack`, { method: "POST", body: JSON.stringify({ all: true }), headers: { cookie: marCookie, "Content-Type": "application/json", "sec-fetch-site": "same-origin" } });
   expect(await res.json()).toEqual({ ok: true, acked: 3 });
   for (const id of notes) expect(hub.receipts(id).find((r) => r.recipient === "human:mar")!.acked_at).not.toBeNull();
   expect(hub.receipts(theirs).find((r) => r.recipient === "human:noa")!.acked_at).toBeNull();
@@ -2249,7 +2257,8 @@ test("the page login over https is a __Host- cookie; an old browser cookie moves
   expect((await write({ "sec-fetch-site": "same-site" })).status).toBe(403);
   expect((await write({ "sec-fetch-site": "cross-site" })).status).toBe(403);
   expect((await write({ "sec-fetch-site": "same-origin" })).status).toBe(200);
-  expect((await write({})).status).toBe(200);
+  // Neither Origin nor Sec-Fetch-Site: not the page's own post, refused (security read 2026-12-06, groups, finding 1).
+  expect((await write({})).status).toBe(403);
 
   // Another site sending the browser to /ui?key=… gets a confirm page, not a login; typed, it logs in at once.
   const cross = await fetch(`${base}/ui?key=${encodeURIComponent(key)}`, { redirect: "manual", headers: { "sec-fetch-site": "cross-site" } });
@@ -2271,12 +2280,12 @@ test("page groups over the page API: the person's own, refused for another perso
   const login = async (key: string) => (await fetch(`${base}/ui?key=${key}`, { redirect: "manual" })).headers.get("set-cookie")!.split(";")[0]!;
   const cookie = await login(uiKey);
   const post = (c: string, path: string, body: unknown) =>
-    fetch(`${base}/ui/api/${path}`, { method: "POST", body: JSON.stringify(body), headers: { cookie: c, "Content-Type": "application/json" } });
+    fetch(`${base}/ui/api/${path}`, { method: "POST", body: JSON.stringify(body), headers: { cookie: c, "Content-Type": "application/json", "sec-fetch-site": "same-origin" } });
   const made = await (await post(cookie, "group/new", { name: "Work" })).json() as { id: string; name: string };
   expect(made.name).toBe("Work");
   expect((await post(cookie, "group/place", { project: "alice/shop", group: made.id })).status).toBe(200);
-  const st = await (await fetch(`${base}/ui/api/state?peek=1`, { headers: { cookie } })).json() as { groups: { id: string; name: string; members: string[] }[] };
-  expect(st.groups).toEqual([{ id: made.id, name: "Work", members: ["alice/shop"] }]);
+  const st = await (await fetch(`${base}/ui/api/state?peek=1`, { headers: { cookie } })).json() as { groups: { id: string; name: string; members: string[]; by_command?: unknown[] }[] };
+  expect(st.groups).toEqual([{ id: made.id, name: "Work", members: ["alice/shop"], by_command: [] }]);
   // Another person: sees no groups of alice's, cannot change them, cannot place alice's project, learns nothing.
   const bobKey = hub.addHuman("grouper").uiKey;
   const bob = await login(bobKey);
@@ -2306,7 +2315,7 @@ test("board views: made only by the page's own post, the page frames exactly the
     const cookie = await login(key);
     const other = await login(otherKey);
     const add = (c: string, body: unknown, headers: Record<string, string> = {}) =>
-      fetch(`${at}/ui/api/slot/add`, { method: "POST", body: JSON.stringify(body), headers: { cookie: c, "Content-Type": "application/json", ...headers } });
+      fetch(`${at}/ui/api/slot/add`, { method: "POST", body: JSON.stringify(body), headers: { cookie: c, "Content-Type": "application/json", "sec-fetch-site": "same-origin", ...headers } });
     // Another site cannot make one for the person; a link with the address in it makes nothing.
     expect((await add(cookie, { address: "https://boards.other.example/b/x" }, { origin: "https://evil.example" })).status).toBe(403);
     await fetch(`${at}/ui?slot=https://boards.other.example/b/x`, { headers: { cookie } });
@@ -2327,10 +2336,10 @@ test("board views: made only by the page's own post, the page frames exactly the
     expect(await csp(other)).toContain("frame-src 'none'");
     const st = await (await fetch(`${at}/ui/api/state?peek=1`, { headers: { cookie: other } })).json() as { slots: unknown[] };
     expect(st.slots).toEqual([]);
-    const rm = await fetch(`${at}/ui/api/slot/remove`, { method: "POST", body: JSON.stringify({ id: made.id }), headers: { cookie: other, "Content-Type": "application/json" } });
+    const rm = await fetch(`${at}/ui/api/slot/remove`, { method: "POST", body: JSON.stringify({ id: made.id }), headers: { cookie: other, "Content-Type": "application/json", "sec-fetch-site": "same-origin" } });
     expect([rm.status, await rm.json()]).toEqual([400, { error: "you have no such board view" }]);
     const mine = await (await fetch(`${at}/ui/api/state?peek=1`, { headers: { cookie } })).json() as { slots: unknown[] };
-    expect(mine.slots).toEqual([{ id: made.id, address: "https://boards.other.example/b/x#w", template: null, origin: "https://boards.other.example", group: null, framed: true }]);
+    expect(mine.slots).toEqual([{ id: made.id, address: "https://boards.other.example/b/x#w", template: null, origin: "https://boards.other.example", group: null, takes_commands: false, framed: true }]);
   } finally {
     if (before === undefined) delete process.env.AXOS_WEB_DIST; else process.env.AXOS_WEB_DIST = before;
     rmSync(dist, { recursive: true, force: true });
@@ -2409,6 +2418,8 @@ test("axos group get|set: the person's own groups, from their machine, JSON in a
   const hers = await run(gina, "get", { folders: [join(d, "shop/web")] });
   expect(hers.out).toEqual({ folders: { [join(d, "shop/web")]: null }, groups: [] });
   expect(hub.pageGroups("alice").map((x) => x.name)).toEqual(["Work"]);
+  // A placement by command carries the machine it ran on until alice confirms it on her page.
+  expect(hub.commandPlaced("alice").map((x) => [x.project, x.by])).toEqual([[SHOP, "dev1"]]);
   // Straight to the route, a project id of someone else's is not resolved either.
   const raw = await (await fetch(`${base}/api/me`, { method: "POST", headers: { Authorization: `Bearer ${g.token}`, "Content-Type": "application/json" }, body: JSON.stringify({ op: "group-get", folders: [{ ref: SHOP }, { ref: "alice/shop" }] }) })).json();
   expect(raw).toEqual({ folders: [null, null], groups: [] });

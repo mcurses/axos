@@ -2171,20 +2171,24 @@ describe("invites", () => {
     expect(hub.agentLabel(r.agent)).toBe("ana/ana-s-macbook-pro");
     // The page key is never shown: a one-time login link logs the first device in and gives it a key of its own.
     expect(r.login).toMatch(/^axoslogin_/);
-    const login = hub.redeemLoginLink(r.login, "Ana's laptop");
+    const login = hub.redeemLoginLink(r.login!, "Ana's laptop");
     expect(login.human).toBe("ana");
     expect(hub.authenticateHuman(login.key)).toBe("ana");
-    expect(() => hub.redeemLoginLink(r.login)).toThrow(/already used/);
+    expect(() => hub.redeemLoginLink(r.login!)).toThrow(/already used/);
     expect(hub.authenticateAgent(r.token)?.id).toBe(r.agent);
     expect(hub.projectsOfHuman("ana")).toEqual([GAME]);
     expect(hub.inviteStatus(code)).toBe("used");
     expect(() => hub.redeemInvite(code, "again")).toThrow(/already used/);
   });
 
-  test("an existing person's invite adds a machine with a login link for it; a taken machine name gets a suffix", () => {
+  test("an existing person's invite adds a machine without a page login; a taken machine name gets a suffix", () => {
+    // A session could make its person a machine invite and redeem it: a page login from it would be a full login to the
+    // person's page (security read 2026-12-06 of the command-placed groups, finding 1). They log a browser in from the page.
     const a = hub.redeemInvite(hub.createInvite("alice", null).code, "dev1");
     expect(hub.agentLabel(a.agent)).toBe("alice/dev1-2");
-    expect(hub.redeemLoginLink(a.login).human).toBe("alice");
+    expect(a.login).toBeNull();
+    const b = hub.redeemInvite(hub.addMachine("alice").code, "dev9");
+    expect(b.login).toBeNull();
   });
 
   test("an invite expires, a made-up code is not valid, and a new person needs a project", () => {
@@ -4067,6 +4071,38 @@ test("0.35.0 migration: a database without page groups gains them, its projects 
   }
 });
 
+test("0.37.0 migration: groups and views of 0.36.0 gain the command mark and the switch; members of a followed group wait", () => {
+  const path = join(tmpdir(), `axos-placed-${process.pid}-${Date.now()}.db`);
+  try {
+    let db = openDb(path);
+    const h = new Hub(db, { now: () => t });
+    h.addHuman("alice");
+    const p = h.addProject("alice/shop");
+    h.addHumanToProject("alice", p);
+    const g = h.createGroup("alice", "Work");
+    h.placeProject("alice", p, g.id);
+    // A group a view followed before the check existed: its members may have come by command, so they wait (finding 5).
+    const q = h.addProject("alice/game");
+    h.addHumanToProject("alice", q);
+    const f = h.createGroup("alice", "Followed");
+    h.placeProject("alice", q, f.id);
+    db.query("INSERT INTO page_slots (human, address, grp, created_at) VALUES ('alice', 'https://boards.other.example/e?p={projects}', ?, 0)").run(f.id);
+    db.exec("ALTER TABLE page_group_members DROP COLUMN added_by; ALTER TABLE page_slots DROP COLUMN take_cmd;");
+    db.close();
+    db = openDb(path);
+    const h2 = new Hub(db, { now: () => t });
+    expect(h2.pageGroups("alice").map((x) => x.members)).toEqual([[p], [q]]);
+    expect(h2.commandPlaced("alice")).toEqual([{ group: f.id, project: q, by: "(earlier)" }]);
+    db.close();
+    // Opened again, nothing is marked twice.
+    db = openDb(path);
+    expect(new Hub(db, { now: () => t }).commandPlaced("alice")).toHaveLength(1);
+    db.close();
+  } finally {
+    for (const suffix of ["", "-wal", "-shm"]) rmSync(path + suffix, { force: true });
+  }
+});
+
 describe("board views on the page (0.35.0)", () => {
   const withOrigins = (origins: string[]) => {
     const h = new Hub(hub.db, { now: () => t, publicUrl: "https://hub.axos.example", frameOrigins: origins, sweep: false });
@@ -4097,7 +4133,7 @@ describe("board views on the page (0.35.0)", () => {
     const h = withOrigins(["https://boards.other.example"]);
     const g = h.createGroup("alice", "Work");
     const s = h.addSlot("alice", "https://boards.other.example/b/x", g.id);
-    expect(h.pageSlots("alice")).toEqual([{ id: s.id, address: "https://boards.other.example/b/x", template: null, origin: "https://boards.other.example", group: g.id }]);
+    expect(h.pageSlots("alice")).toEqual([{ id: s.id, address: "https://boards.other.example/b/x", template: null, origin: "https://boards.other.example", group: g.id, takes_commands: false }]);
     expect(h.pageSlots("bob")).toEqual([]);
     expect(refusal(() => h.removeSlot("bob", s.id))).toBe("you have no such board view");
     expect(refusal(() => h.moveSlot("bob", s.id, null))).toBe("you have no such board view");
@@ -4147,6 +4183,56 @@ describe("board views on the page (0.35.0)", () => {
     h.deleteGroup("alice", g.id);
     expect(h.pageSlots("alice").map((x) => [x.id, x.group])).toEqual([[fixed.id, null]]);
     h.removeSlot("alice", fixed.id);
+  });
+
+  test("a project placed by command waits for the person's confirming before a following view takes it (0.37.0)", () => {
+    const h = withOrigins(["https://boards.other.example"]);
+    const g = h.createGroup("alice", "Work");
+    const s = h.addSlot("alice", "https://boards.other.example/embed?projects={projects}", g.id);
+    const view = () => h.pageSlots("alice").find((x) => x.id === s.id)!;
+    h.placeProject("alice", SHOP, g.id);                      // on the page: shown at once
+    h.placeProject("alice", GAME, g.id, undefined, "laptop");  // by command: in the group, not in the view
+    expect(h.pageGroups("alice")[0]!.members).toEqual([SHOP, GAME]);
+    expect(view().address).toBe(`https://boards.other.example/embed?projects=${h.projectName(SHOP)}`);
+    expect(h.commandPlaced("alice")).toEqual([{ group: g.id, project: GAME, by: "laptop" }]);
+    // A reorder by command keeps a confirmed project confirmed and a waiting one waiting.
+    h.placeProject("alice", SHOP, g.id, 1, "laptop");
+    expect(h.commandPlaced("alice").map((x) => x.project)).toEqual([GAME]);
+    // Bob cannot confirm or switch anything of Alice's.
+    expect(refusal(() => h.confirmPlaced("bob", g.id, [GAME]))).toBe(`you have no group '${g.id}'`);
+    expect(refusal(() => h.slotTakesCommands("bob", s.id, true))).toBe("you have no such board view");
+    // A view set to take commands shows it, still listed as placed by command until confirmed.
+    h.slotTakesCommands("alice", s.id, true);
+    expect(view().takes_commands).toBe(true);
+    expect(view().address).toBe(`https://boards.other.example/embed?projects=${h.projectName(GAME)},${h.projectName(SHOP)}`);
+    h.slotTakesCommands("alice", s.id, false);
+    // A drag on the page within the group keeps it waiting (finding 3).
+    h.placeProject("alice", GAME, g.id, 0);
+    expect(h.commandPlaced("alice").map((x) => x.project)).toEqual([GAME]);
+    // Confirming releases only what the page showed (finding 2): a project slipped in since stays held.
+    const third = h.addProject("alice/third");
+    h.placeProject("alice", third, g.id, undefined, "laptop");
+    expect(h.confirmPlaced("alice", g.id, [GAME])).toBe(1);
+    expect(h.commandPlaced("alice").map((x) => x.project)).toEqual([third]);
+    h.placeProject("alice", third, null);
+    // A view moved to another group no longer takes commands (finding 4).
+    const g3 = h.createGroup("alice", "Moved");
+    h.slotTakesCommands("alice", s.id, true);
+    h.moveSlot("alice", s.id, g3.id);
+    expect(view().takes_commands).toBe(false);
+    h.moveSlot("alice", s.id, g.id);
+    h.deleteGroup("alice", g3.id);
+    expect(h.commandPlaced("alice")).toEqual([]);
+    expect(view().address).toBe(`https://boards.other.example/embed?projects=${h.projectName(GAME)},${h.projectName(SHOP)}`);
+    // Moving to another group by command marks it again; a removal by command takes effect at once.
+    const g2 = h.createGroup("alice", "Side");
+    h.placeProject("alice", GAME, g2.id, undefined, "laptop");
+    h.placeProject("alice", GAME, g.id, undefined, "laptop");
+    expect(view().address).toBe(`https://boards.other.example/embed?projects=${h.projectName(SHOP)}`);
+    h.placeProject("alice", SHOP, null, undefined, "laptop");
+    expect(view().address).toBe("https://boards.other.example/embed?projects=");
+    h.deleteGroup("alice", g2.id);
+    h.deleteGroup("alice", g.id);
   });
 
 });
@@ -4199,4 +4285,27 @@ describe("an ask's card (0.35.0)", () => {
       for (const suffix of ["", "-wal", "-shm"]) rmSync(path + suffix, { force: true });
     }
   });
+});
+
+test("no dialog nobody sees: the main seat's holder is exempt; another session is told where questions go; refusals are counted per project", () => {
+  const one = opened(DEV1, { client_session: "aaaa0001-de4e-4733-bf41-1e0e45605f16", project: SHOP, name: "one" });
+  const two = opened(DEV3, { client_session: "aaaa0002-de4e-4733-bf41-1e0e45605f16", project: SHOP, name: "two" });
+  // The first hooked session took the main seat.
+  expect(hub.mainSeat(one, SHOP)).toBe("self");
+  expect(hub.noDialogLine(one, SHOP)).toBe("");
+  expect(hub.mainSeat(two, SHOP)).toBe("other");
+  expect(hub.noDialogLine(two, SHOP)).toContain("to role:main (the session alice talks to), or onto their page");
+  // Its holder away: nobody reachable holds it, and the line points to the page only.
+  t += 3_600_000;
+  expect(hub.mainSeat(two, SHOP)).toBe("none");
+  expect(hub.noDialogLine(two, SHOP)).not.toContain("role:main");
+  hub.touch(DEV1);
+  // Counted at most once a minute per session.
+  expect(hub.dialogRefused(two, SHOP)).toBe(true);
+  expect(hub.dialogRefused(two, SHOP)).toBe(false);
+  t += 61_000;
+  expect(hub.dialogRefused(two, SHOP)).toBe(true);
+  // Taking the main seat soon after a refusal is counted with the refusals.
+  hub.claimRole(DEV3, SHOP, "main", "the person asked for it here", two);
+  expect(hub.health(0).dialogs_refused).toEqual([{ project: "alice/shop", refused: 2, main_after: 1 }]);
 });

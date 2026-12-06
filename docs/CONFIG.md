@@ -157,6 +157,7 @@ The Claude Code plugin reads these; another client can ignore them or reuse the 
 | `folders` | array | Folder rules: which folders or repositories belong to which project. `axos use` writes them. |
 | `check_every_s` | number | Minimum seconds between hub checks in the after-tool-call hook. Default 30. Prompt, start and stop hooks always check. |
 | `admin_ssh` | string | The ssh host of the hub's server: `axos admin <command>` runs `axos <command>` there. `AXOS_ADMIN_SSH` overrides it. |
+| `dialog_window_min` | integer | In a session that does not hold your main seat, a question dialog (Claude Code's AskUserQuestion) opens only when you typed into that session, or answered a dialog there, within this many minutes (a prompt on the launch command line and a run started with `AXOS_NO_PROMPT_LOG` do not count); otherwise the session is told to ask on your page or through role:main instead. 0 to 1440, default 10; 0 lets every dialog open; any other value means 10. A wish, not a wall: a session runs as you and could change this file. To be sure an unattended session never opens a dialog, start it with `--disallowedTools AskUserQuestion`. |
 | `outlet` | string | A shell command the hooks run when the roles a session holds change, with `{"event", "session", "project", "labels"}` on stdin (plugin/README.md, "The outlet"). One second at most; it never fails a hook. |
 
 `folders` entries:
@@ -258,7 +259,7 @@ id>"}` in `trusted.json`.
 ## The plugin's behavior
 
 - Hooks (`plugin/hooks/hooks.json`): `SessionStart` runs `hook start` (10 s limit), `UserPromptSubmit` runs `hook prompt`
-  (10 s), `PostToolUse` runs `hook tool` (10 s, throttled by `check_every_s`), `Stop` runs `hook stop` (10 s),
+  (10 s), `PreToolUse` on AskUserQuestion runs `hook dialog` (10 s, see `dialog_window_min`), `PostToolUse` runs `hook tool` (10 s, throttled by `check_every_s`), `Stop` runs `hook stop` (10 s),
   `SessionEnd` runs `hook end` (5 s). Calls to the hub time out after 4 seconds.
 - `start` and `end` map to the hub's events of the same name; every other hook sends `check`.
 - At `Stop`, if messages arrived during the turn, the hook asks Claude Code to continue so the session reads them.

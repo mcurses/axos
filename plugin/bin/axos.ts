@@ -32,7 +32,7 @@
 // above it, once the person on this machine has trusted that file: a cloned repo must not steer sessions into a project.
 
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir, hostname, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
@@ -58,6 +58,7 @@ interface Config {
   check_every_s?: number; // how often PostToolUse looks for new messages during a long turn
   admin_ssh?: string; // the ssh host of the hub's server: `axos admin …` runs `axos …` there (the hub's admin command)
   outlet?: string; // a command run with {event, session, project, labels} on stdin when a session's roles change
+  dialog_window_min?: number; // a question dialog opens only this long after the person typed here (0: always; default 10)
 }
 
 const HOME = homedir();
@@ -329,7 +330,7 @@ function headers(id: Identity): Record<string, string> {
   return h;
 }
 
-async function hookCall(id: Identity, event: string, stop = false, extra: Record<string, unknown> = {}): Promise<{ context?: string; error?: string; labels?: string[] }> {
+async function hookCall(id: Identity, event: string, stop = false, extra: Record<string, unknown> = {}): Promise<{ context?: string; error?: string; labels?: string[]; main?: string; person?: string }> {
   const res = await fetch(`${id.c.url.replace(/\/$/, "")}/api/hook`, {
     method: "POST",
     headers: { ...headers(id), "Content-Type": "application/json" },
@@ -337,7 +338,7 @@ async function hookCall(id: Identity, event: string, stop = false, extra: Record
     signal: AbortSignal.timeout(TIMEOUT_MS),
   });
   if (res.status === 401) return { error: "token" };
-  return (await res.json()) as { context?: string; error?: string; labels?: string[] };
+  return (await res.json()) as { context?: string; error?: string; labels?: string[]; main?: string; person?: string };
 }
 
 // ---------------------------------------------------------------- hooks
@@ -360,7 +361,9 @@ function markUsed(sessionId: string): void {
 
 function stateFile(sessionId: string): string {
   const dir = join(process.env.CLAUDE_PLUGIN_DATA ?? join(tmpdir(), "axos-plugin"), "state");
-  mkdirSync(dir, { recursive: true });
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  // A folder made by an older plugin keeps its old mode unless set here (re-read 2026-12-06, L1).
+  try { chmodSync(dir, 0o700); } catch { /* not ours: the name check still holds */ }
   return join(dir, `${sessionId}.json`);
 }
 
@@ -553,9 +556,44 @@ function wakeupOffText(): string {
     `\`${a.line}\` (sessions started after it wake on messages); offer it, and add it only on their yes.`;
 }
 
+// No dialog nobody sees (design 2026-12-06). A question dialog in a terminal waits until someone answers it there; in a
+// session the person is not watching, it stops the work unseen. So a session that does not hold its person's main seat
+// opens one only when the person typed into it within the window; otherwise the call is refused with where the question
+// goes instead. A guide rail, not a wall: the session runs as the person and could change this file; the wall is starting
+// it with --disallowedTools AskUserQuestion. With the hub unreachable or an older hub the dialog opens; with no record of
+// a typed prompt (a launch-line prompt, a run started with AXOS_NO_PROMPT_LOG) it is refused, since that is the run nobody
+// watches. An answered dialog counts as the person present (security read 2026-12-06 of the no-dialog build, M1 and L2).
+export function dialogWindow(c: { dialog_window_min?: unknown }): number {
+  const w = c.dialog_window_min;
+  return typeof w === "number" && Number.isInteger(w) && w >= 0 && w <= 1440 ? w : 10;
+}
+export function dialogRefusal(o: { main?: unknown; unreachable?: boolean; window: number; lastTyped: number | null; now: number; person: string }): string | null {
+  if (o.window === 0 || o.unreachable || (o.main !== "other" && o.main !== "none")) return null;
+  if (o.lastTyped !== null && o.now - o.lastTyped <= o.window * 60_000) return null;
+  const since = o.lastTyped === null ? "has not typed in this session" : `has not typed in this session for ${Math.round((o.now - o.lastTyped) / 60_000)} min`;
+  return `Not asked: ${o.person} ${since}, so a dialog here waits unseen. ` +
+    `${o.main === "other" ? "Send the question to role:main, or ask_human" : "Ask with ask_human"} with a default and a deadline, and carry on with what does not depend on the answer.`;
+}
+
+async function dialogHook(input: { session_id?: string; cwd?: string; session_title?: string; agent_id?: string }): Promise<void> {
+  const id = identity(input.session_id, input.cwd, input.session_title);
+  if (!id || id.quiet || !id.project) return;
+  const state = readJson<{ unreachable?: boolean; main?: unknown; person?: string; present?: unknown }>(stateFile(id.sessionId)) ?? {};
+  // A headless run has no person at its terminal: nothing it records counts as typed.
+  const times = process.env.AXOS_NO_PROMPT_LOG ? [] : [...readPrompts(id.sessionId).map((p) => p.t), ...(typeof state.present === "number" && state.present <= Date.now() + 60_000 ? [state.present] : [])];
+  // The person's name as the hub writes names, nothing else: the state folder may be a shared temporary one (L1).
+  const person = typeof state.person === "string" && /^[a-z0-9][a-z0-9._-]{0,47}$/.test(state.person) ? state.person : "your human";
+  const reason = dialogRefusal({ main: state.main, unreachable: state.unreachable, window: dialogWindow(id.c), now: Date.now(),
+    lastTyped: times.length ? Math.max(...times) : null, person });
+  if (!reason) return;
+  await hookCall(id, "refused").catch(() => {});
+  process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: reason } }));
+}
+
 async function hook(kind: string): Promise<void> {
   const input = (await Bun.stdin.json().catch(() => ({}))) as { session_id?: string; cwd?: string; stop_hook_active?: boolean; session_title?: string; prompt?: string;
     error?: string; error_details?: string; last_assistant_message?: string; agent_id?: string; tool_name?: string; tool_input?: { prompt?: unknown } };
+  if (kind === "dialog") return dialogHook(input);
   // A subagent's tool calls fire the same hooks (with agent_id): mail picked up there would land in the subagent's
   // context, not its session's conversation, so the session's own next step collects it (2026-11-30).
   if (kind === "tool" && input.session_id && (input.tool_name === "CronCreate" || input.tool_name === "ScheduleWakeup") && typeof input.tool_input?.prompt === "string") {
@@ -605,7 +643,12 @@ async function hook(kind: string): Promise<void> {
     await hookCall(id, "failure", false, { error: input.error, text }).catch(() => {});
     return;
   }
-  const state = readJson<{ last_check?: number; unreachable?: boolean; labels?: string[] }>(stateFile(id.sessionId)) ?? {};
+  const state = readJson<{ last_check?: number; unreachable?: boolean; labels?: string[]; main?: string; person?: string; used?: boolean; present?: number }>(stateFile(id.sessionId)) ?? {};
+  // A question dialog answered in this terminal: the person is at it, like a typed prompt (no-dialog build, L2).
+  if (kind === "tool" && input.tool_name === "AskUserQuestion" && !process.env.AXOS_NO_PROMPT_LOG) {
+    state.present = Date.now();
+    writeFileSync(stateFile(id.sessionId), JSON.stringify(state), { mode: 0o600 });
+  }
   if (kind === "tool") {
     const every = (id.c.check_every_s ?? 30) * 1000;
     if (state.last_check && Date.now() - state.last_check < every) return;
@@ -622,6 +665,10 @@ async function hook(kind: string): Promise<void> {
     else context = r.context ?? "";
     // The session's roles, from the hub's view, to the person's outlet when they change.
     if (Array.isArray(r.labels) && kind !== "end") state.labels = await toOutlet(id.c.outlet, r.labels, state.labels, kind === "start", id.sessionId, id.project ?? null);
+    // Who holds the person's main seat, from the hub's view, kept apart from the outlet: the dialog hook reads it.
+    // Cleared when an answer lacks them (an older hub after a rollback, a refused token): no stale refusal (M2).
+    state.main = typeof r.main === "string" ? r.main : undefined;
+    state.person = typeof r.person === "string" ? r.person : undefined;
     if (state.unreachable && kind !== "end") context = ["AXOS hub is reachable again.", context].filter(Boolean).join("\n\n");
     state.unreachable = false;
   } catch {
@@ -632,7 +679,7 @@ async function hook(kind: string): Promise<void> {
   if (kind === "start" && context && !state.unreachable && wakeupOff() === true) context = `${context}\n${wakeupOffText()}`;
   if (adopted) context = [adopted, context].filter(Boolean).join("\n\n");
   state.last_check = Date.now();
-  writeFileSync(stateFile(id.sessionId), JSON.stringify(state));
+  writeFileSync(stateFile(id.sessionId), JSON.stringify(state), { mode: 0o600 });
   if (!context || kind === "end") return;
   if (kind === "stop") {
     // New messages arrived during the turn: let the session look at them before it stops. As additional context, not a
@@ -963,7 +1010,7 @@ async function joinHub(args: string[]): Promise<void> {
     console.log(`Your page (this link logs this machine's browser in; it works once, within ten minutes; if no browser opened, paste it):\n  ${r.page}`);
     // Only a person at a terminal gets a browser window; a script, a test or an agent running this gets the link alone.
     if (process.stdout.isTTY) try { Bun.spawn([process.platform === "darwin" ? "open" : "xdg-open", r.page], { stdout: "ignore", stderr: "ignore" }); } catch { /* no browser here: the link is printed */ }
-  }
+  } else console.log("To open your page in this machine's browser: on your page, Humans, Add device.");
   const greet = r.greet ?? r.invited_by;
   console.log(`Restart Claude Code (every open window)${greet ? `, then say in any of them: tell ${greet} hello` : ""}.`);
   if (r.project) {

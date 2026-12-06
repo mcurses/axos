@@ -183,6 +183,7 @@ function handleEvents(hub: Hub, req: Request, agent: AgentRow, conn: Connection)
 //   check  — before a prompt, after tool calls, at stop: messages not yet shown to this session
 //   end    — session closed: roles and leases are given up, role mail stays with the role
 //   failure — a turn ended on an API error (StopFailure): a usage limit or account error marks the session unable to read
+//   refused — the plugin turned away a question dialog in this session's terminal: counted, no text
 async function handleHook(hub: Hub, req: Request, agent: AgentRow, conn: Connection): Promise<Response> {
   if (req.method !== "POST") return new Response("method not allowed\n", { status: 405 });
   if (!conn.session) return json({ error: "x-axos-session header is required" }, 400);
@@ -192,6 +193,11 @@ async function handleHook(hub: Hub, req: Request, agent: AgentRow, conn: Connect
   try { parsed = JSON.parse(raw || "{}") ?? {}; } catch { return json({ error: "hook body is not JSON" }, 400); }
   const body = parsed as { event?: string; stop?: boolean; wake?: boolean; prompt?: boolean; remote?: boolean; error?: string; text?: string; roles?: (string | { role: string; reason?: string; description?: string })[]; roles_managed?: boolean };
   const session = conn.session;
+  // A question dialog the plugin turned away: counted in the connection's project, no text (no-dialog design).
+  if (body.event === "refused") {
+    if (conn.project) hub.dialogRefused(session, conn.project);
+    return json({ context: "" });
+  }
   const firstHook = hub.hooked(session);
   if (body.event === "failure") {
     hub.turnFailed(session, typeof body.error === "string" ? body.error : "unknown", typeof body.text === "string" ? body.text.slice(0, 500) : "");
@@ -314,6 +320,7 @@ async function handleHook(hub: Hub, req: Request, agent: AgentRow, conn: Connect
             `Messaging another session or role, leasing a shared resource, or asking ${agent.human} on their phone is described in the axos skill.`,
           ...notes,
           ...hub.seatHints(session, p),
+          hub.noDialogLine(session, p),
           // Where this person's open roles are (a feedback address): one line each, its description and its address.
           ...hub.openRolesOf(agent.human).filter((r) => r.project !== p || !held.includes(r.role))
             .map((r) => hub.projectOwner(r.project) === agent.human
@@ -339,11 +346,11 @@ async function handleHook(hub: Hub, req: Request, agent: AgentRow, conn: Connect
           outdated(),
         ].filter(Boolean);
         const msgs = pending();
-        return json({ context: show([lines.join("\n"), msgs].filter(Boolean).join("\n\n")), labels: hub.tabLabels(session, p) });
+        return json({ context: show([lines.join("\n"), msgs].filter(Boolean).join("\n\n")), labels: hub.tabLabels(session, p), main: hub.mainSeat(session, p), person: agent.human });
       }
       case "check": {
         const notes = conn.project ? syncRoles(conn.project) : [];
-        return json({ context: show([notes.join("\n"), pending()].filter(Boolean).join("\n\n")), ...(conn.project ? { labels: hub.tabLabels(session, conn.project) } : {}) });
+        return json({ context: show([notes.join("\n"), pending()].filter(Boolean).join("\n\n")), ...(conn.project ? { labels: hub.tabLabels(session, conn.project), main: hub.mainSeat(session, conn.project), person: agent.human } : {}) });
       }
       case "end":
         hub.endSession(session, "the session closed");
@@ -486,11 +493,12 @@ async function handleMe(hub: Hub, req: Request, agent: AgentRow): Promise<Respon
         const prj = hub.folderProject(human, { ref: typeof f.ref === "string" ? f.ref.slice(0, 300) : null,
           remotes: Array.isArray(f.remotes) ? f.remotes.slice(0, 20).filter((r): r is string => typeof r === "string").map((r) => r.slice(0, 300)) : [] });
         if (!prj) throw new AxosError("this folder belongs to no project of yours");
-        if (b.group === null) { hub.placeProject(human, prj, null); return json({ group: null }); }
+        // Placed by command: marked with this machine until the person confirms it on the page (Hub.placeProject).
+        if (b.group === null) { hub.placeProject(human, prj, null, undefined, agent.name); return json({ group: null }); }
         if (!g) throw new AxosError("group is {\"id\"}, {\"name\"} or null");
         const target = typeof g.id === "string" ? { id: g.id } : typeof g.name === "string" ? hub.groupNamed(human, g.name) ?? hub.createGroup(human, g.name) : null;
         if (!target) throw new AxosError("group is {\"id\"}, {\"name\"} or null");
-        hub.placeProject(human, prj, target.id);
+        hub.placeProject(human, prj, target.id, undefined, agent.name);
         return json({ group: hub.groupOf(human, prj) });
       }
       case "remember-remote": hub.rememberRemote(human, str("remote"), str("project")); return json({ said: [] });
@@ -663,7 +671,7 @@ async function handleJoin(hub: Hub, req: Request): Promise<Response> {
     const base = hub.publicUrl || new URL(req.url).origin;
     return json({
       protocol: PROTOCOL, hub: base, human: r.human, agent: hub.agentLabel(r.agent), token: r.token,
-      page: `${base}/ui/login/${r.login}`, // one-time, ten minutes: logs this machine's browser in
+      page: r.login ? `${base}/ui/login/${r.login}` : null, // a new person only: one-time, ten minutes, logs this machine's browser in
       invited_by: r.invited_by, greet: r.greet, projects: r.projects.map((p) => hub.projectName(p)),
       project: r.project, // the work the invite carried: {name, repo}, or null
     });

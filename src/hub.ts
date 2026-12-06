@@ -1085,7 +1085,7 @@ export class Hub {
   // Sets up the machine: its agent (named after the machine, made unique), its token, and the person if new.
   // Also: a new person's page key is made and never shown (a one-time login link stands in for it); an invite made on
   // someone's page pairs the two people in a project of their own.
-  redeemInvite(code: string, machine: string): { human: string; agent: string; token: string; login: string; invited_by: string | null; greet: string | null; projects: string[]; project: { name: string; repo: string } | null } {
+  redeemInvite(code: string, machine: string): { human: string; agent: string; token: string; login: string | null; invited_by: string | null; greet: string | null; projects: string[]; project: { name: string; repo: string } | null } {
     const status = this.inviteStatus(code);
     if (status !== "open") throw new AxosError(status === "unknown" ? "this invite link is not valid" : `this invite link was already ${status === "used" ? "used" : "expired"}; ask for a new one`);
     const inv = this.db.query("SELECT * FROM invites WHERE code_hash = ?").get(hashSecret(code)) as { id: number; human: string; project: string | null; invited_by: string | null; new_human: number | null };
@@ -1103,7 +1103,8 @@ export class Hub {
           && (inv.invited_by === inv.human || this.isOperator(inv.invited_by));
         if (!ok) project = null;
       }
-      if (!this.db.query("SELECT 1 FROM humans WHERE name = ?").get(inv.human)) {
+      const isNew = !this.db.query("SELECT 1 FROM humans WHERE name = ?").get(inv.human);
+      if (isNew) {
         this.addHuman(inv.human, undefined, false);
         if (project) {
           this.addHumanToProject(inv.human, project);
@@ -1122,7 +1123,10 @@ export class Hub {
       // Whom to say hello to: the inviter, else the owner of the project an admin's invite put them into.
       const owner = project ? this.projectOwner(project) : null;
       const greet = inv.invited_by && inv.invited_by !== inv.human ? inv.invited_by : owner && owner !== inv.human ? owner : null;
-      return { human: inv.human, agent: id, token, login: this.createLoginLink(inv.human).token, invited_by: inv.invited_by, greet, projects: this.projectsOf(id), project: carried };
+      // A page login only for a person who has no page yet. A person who has one logs a new browser in from it: a
+      // session that made itself a machine invite would otherwise get a full login to its person's page (security read
+      // 2026-12-06 of the command-placed groups, finding 1).
+      return { human: inv.human, agent: id, token, login: isNew ? this.createLoginLink(inv.human).token : null, invited_by: inv.invited_by, greet, projects: this.projectsOf(id), project: carried };
     })();
     // The inviter hears that their link was used (quietly): a forwarded or stolen link does not go unnoticed.
     if (out.invited_by && out.invited_by !== out.human) {
@@ -2176,6 +2180,11 @@ export class Hub {
     } else if (prev !== me) {
       this.event(addr(me), "role.claimed", project, { role });
     }
+    // The main seat taken within half an hour of a refused dialog in the same session: counted with the refusals, since
+    // taking the seat is one way around the refusal (security read of the no-dialog design, finding 4).
+    if (isMainRole(role) && prev !== me && session && this.db.query("SELECT 1 FROM events WHERE kind = 'dialog.refused' AND actor = ? AND at >= ?").get(`session:${session}`, t - 1_800_000)) {
+      this.event(addr(me), "dialog.main_after_refusal", project, { forced: !!prev });
+    }
     this.emit(addr(me), { kind: "role" });
     return { took_over_from: prev && prev !== me ? prev : null };
   }
@@ -2300,6 +2309,33 @@ export class Hub {
       if (waiting.length) out.push(`As main here: ${waiting.map((r) => `${r.role} is vacant with ${r.n} message${r.n === 1 ? "" : "s"} waiting`).join("; ")}. Claim a role if it is yours, or tell your human which session should.`);
     }
     return out;
+  }
+
+  // Who holds the person's main seat in this project, from this session's view: itself, another session that is online,
+  // or nobody reachable. The plugin keeps it to decide whether a question dialog in this terminal may open (no-dialog
+  // design 2026-12-06): the main seat's holder is the session its person talks to.
+  mainSeat(session: string, project: string): "self" | "other" | "none" {
+    const holder = (this.db.query("SELECT holder FROM roles WHERE project = ? AND role = ?").get(project, mainRole(this.humanOfHolder(session) ?? "")) as { holder: string | null } | null)?.holder;
+    if (holder === session) return "self";
+    return holder && this.isOnline(holder) ? "other" : "none";
+  }
+
+  // The start line for a session that does not hold the main seat: where a decision only its person can make goes.
+  noDialogLine(session: string, project: string): string {
+    const seat = this.mainSeat(session, project);
+    if (seat === "self") return "";
+    const who = this.humanOfHolder(session) ?? "your human";
+    return `A decision only ${who} can make goes ${seat === "other" ? `to role:main (the session ${who} talks to), or ` : ""}onto their page as an ask with a default and a deadline (ask_human). ` +
+      `It never goes into a question dialog in this terminal, unless ${who} typed into this session in the last few minutes.`;
+  }
+
+  // A question dialog the plugin turned away in this session: counted per project, at most one a minute per session, no
+  // text. A high count says the start line is not working. The project is the connection's, never the caller's word.
+  dialogRefused(session: string, project: string): boolean {
+    const last = this.db.query("SELECT at FROM events WHERE kind = 'dialog.refused' AND actor = ? ORDER BY at DESC LIMIT 1").get(`session:${session}`) as { at: number } | null;
+    if (last && this.now() - last.at < 60_000) return false;
+    this.event(`session:${session}`, "dialog.refused", project, {});
+    return true;
   }
 
   // The labels a session's terminal tab shows (a terminal app's tab labels, written by the plugin): the roles it holds here, its
@@ -3798,19 +3834,42 @@ export class Hub {
   }
 
   // A project of the person's into a group (at index, else last), or out of every group (null). A project is in at most
-  // one group, so placing it moves it.
-  placeProject(human: string, project: string, group: string | null, index?: number): void {
+  // one group, so placing it moves it. `byCommand` names the machine when a group command placed it: the hub cannot
+  // tell the person's drag in their sidebar from a session calling the same command, so such a placement is marked and
+  // a following view leaves it out until the person confirms it on the page (or the view takes commands). A move within
+  // the same group keeps the mark as it was; a removal needs no confirming, it only narrows what a view is told.
+  placeProject(human: string, project: string, group: string | null, index?: number, byCommand?: string): void {
     if (!this.humanInProject(human, project)) throw new AxosError("you are not in that project");
     const g = group === null ? null : this.ownGroup(human, group);
     this.db.transaction(() => {
+      const was = this.db.query("SELECT grp, added_by FROM page_group_members WHERE human = ? AND project = ?").get(human, project) as { grp: string; added_by: string | null } | null;
       this.db.query("DELETE FROM page_group_members WHERE human = ? AND project = ?").run(human, project);
       if (!g) return;
-      const rest = (this.db.query("SELECT project FROM page_group_members WHERE grp = ? ORDER BY position").all(g.id) as { project: string }[]).map((r) => r.project);
+      // Within its group a move keeps the mark, from the page too: only "Show in views" releases a project (security read
+      // 2026-12-06 of the command-placed groups, finding 3). Into another group: the page's move is the person's word.
+      const mark = was?.grp === g.id ? was.added_by : byCommand === undefined ? null : oneLine(byCommand, 60) || "a machine";
+      const rest = this.db.query("SELECT project, added_by FROM page_group_members WHERE grp = ? ORDER BY position").all(g.id) as { project: string; added_by: string | null }[];
       const at = index === undefined || !Number.isInteger(index) ? rest.length : Math.max(0, Math.min(index, rest.length));
-      rest.splice(at, 0, project);
+      rest.splice(at, 0, { project, added_by: mark });
       this.db.query("DELETE FROM page_group_members WHERE grp = ?").run(g.id);
-      rest.forEach((p, i) => this.db.query("INSERT INTO page_group_members (grp, human, project, position) VALUES (?, ?, ?, ?)").run(g.id, human, p, i));
+      rest.forEach((p, i) => this.db.query("INSERT INTO page_group_members (grp, human, project, position, added_by) VALUES (?, ?, ?, ?, ?)").run(g.id, human, p.project, i, p.added_by));
     })();
+  }
+
+  // Projects placed by command and not yet confirmed, per group of the person's: the page shows them as one line.
+  commandPlaced(human: string): { group: string; project: string; by: string }[] {
+    const mine = new Set(this.projectsOfHuman(human));
+    return (this.db.query("SELECT grp, project, added_by FROM page_group_members WHERE human = ? AND added_by IS NOT NULL ORDER BY grp, position").all(human) as { grp: string; project: string; added_by: string }[])
+      .filter((r) => mine.has(r.project)).map((r) => ({ group: r.grp, project: r.project, by: r.added_by }));
+  }
+
+  // The person, on the page, confirms what commands placed in one of their groups: following views take it from now on.
+  // Only the projects the page showed: one a command slips in after the page last loaded stays held (security read
+  // 2026-12-06 of the command-placed groups, finding 2).
+  confirmPlaced(human: string, group: string, projects: string[]): number {
+    const g = this.ownGroup(human, group);
+    const q = this.db.query("UPDATE page_group_members SET added_by = NULL WHERE grp = ? AND human = ? AND project = ? AND added_by IS NOT NULL");
+    return this.db.transaction(() => [...new Set(projects.slice(0, 500))].reduce((n, p) => n + q.run(g.id, human, String(p)).changes, 0))();
   }
 
   // The person's group of exactly this name (after cleaning), if any: a repeated "make it" finds the one made before.
@@ -3844,19 +3903,20 @@ export class Hub {
   // A view whose address holds {projects} follows its group: the address is written from the group's projects each time
   // the page reads it, so the view changes with the group and the other tool never learns the group's name. `template`
   // is the address as the person typed it, null for a fixed one.
-  pageSlots(human: string): { id: number; address: string; template: string | null; origin: string; group: string | null }[] {
-    const rows = this.db.query("SELECT id, address, grp FROM page_slots WHERE human = ? ORDER BY id").all(human) as { id: number; address: string; grp: string | null }[];
+  pageSlots(human: string): { id: number; address: string; template: string | null; origin: string; group: string | null; takes_commands: boolean }[] {
+    const rows = this.db.query("SELECT id, address, grp, take_cmd FROM page_slots WHERE human = ? ORDER BY id").all(human) as { id: number; address: string; grp: string | null; take_cmd: number }[];
     const groups = new Map(this.pageGroups(human).map((g) => [g.id, g.members]));
+    const unconfirmed = new Set(this.commandPlaced(human).map((x) => x.project));
     // An origin the operator has since withdrawn is not framed any more; the slot stays so the person can remove it.
     return rows.map((r) => {
       const follows = SLOT_TOKEN.test(r.address);
-      const names = (groups.get(r.grp ?? "") ?? []).map((p) => this.projectName(p)).filter((n): n is string => !!n);
+      const names = (groups.get(r.grp ?? "") ?? []).filter((p) => r.take_cmd || !unconfirmed.has(p)).map((p) => this.projectName(p)).filter((n): n is string => !!n);
       const origin = new URL(r.address).origin;
       const list = names.map((n) => encodeURIComponent(n).replace(/%2F/g, "/")).join(",");
       let address = follows ? r.address.replace(SLOT_TOKEN_ALL, () => list) : r.address;
       // Names hold only [a-z0-9._-], so the site cannot change; checked anyway, and an empty list stands in if it did.
       if (new URL(address).origin !== origin) address = r.address.replace(SLOT_TOKEN_ALL, () => "");
-      return { id: r.id, address, template: follows ? r.address : null, origin, group: r.grp };
+      return { id: r.id, address, template: follows ? r.address : null, origin, group: r.grp, takes_commands: !!r.take_cmd };
     });
   }
 
@@ -3886,7 +3946,16 @@ export class Hub {
     if (group !== null) this.ownGroup(human, group);
     const row = this.db.query("SELECT address FROM page_slots WHERE id = ? AND human = ?").get(Number(id), human) as { address: string } | null;
     if (row && group === null && SLOT_TOKEN.test(row.address)) throw new AxosError("this view follows a group: it moves to another group, or is removed");
-    const r = this.db.query("UPDATE page_slots SET grp = ? WHERE id = ? AND human = ?").run(group, Number(id), human);
+    // A view that moves to another group no longer takes commands: the person turned that on for the group it was in
+    // (security read 2026-12-06 of the command-placed groups, finding 4).
+    const r = this.db.query("UPDATE page_slots SET take_cmd = CASE WHEN grp IS ? THEN take_cmd ELSE 0 END, grp = ? WHERE id = ? AND human = ?").run(group, group, Number(id), human);
+    if (!r.changes) throw new AxosError("you have no such board view");
+  }
+
+  // Set only on the page: whether this view takes projects placed by command without the person's confirming. With it
+  // on, any session of the person's on a machine with the group commands decides which names this view's site is told.
+  slotTakesCommands(human: string, id: number, on: boolean): void {
+    const r = this.db.query("UPDATE page_slots SET take_cmd = ? WHERE id = ? AND human = ?").run(on ? 1 : 0, Number(id), human);
     if (!r.changes) throw new AxosError("you have no such board view");
   }
 
@@ -4391,6 +4460,11 @@ export class Hub {
       messages: one<{ n: number }>("SELECT COUNT(*) AS n FROM messages WHERE created_at >= ?", since).n,
       delivered, open, stuck_sessions, dormant_sessions, unread_agents, unused_machines, unread_roles, unread_humans,
       pushes: { sent: count("push.sent"), failed: count("push.failed") },
+      // Question dialogs turned away per project, and main seats taken soon after one (no-dialog design, 2026-12-06).
+      dialogs_refused: all<{ project: string; refused: number; main_after: number }>(
+        `SELECT project, SUM(kind = 'dialog.refused') AS refused, SUM(kind = 'dialog.main_after_refusal') AS main_after FROM events
+          WHERE kind IN ('dialog.refused', 'dialog.main_after_refusal') AND at >= ? AND project IS NOT NULL GROUP BY project ORDER BY refused DESC`, since)
+        .map((r) => ({ ...r, project: this.projectName(r.project) ?? r.project })),
       expired_since: count("delivery.expired") ? one<{ n: number }>("SELECT COALESCE(SUM(json_extract(data_json, '$.n')), 0) AS n FROM events WHERE kind = 'delivery.expired' AND at >= ?", since).n : 0,
       new: { humans: names("human.added", "name").length ? names("human.added", "name") : all<{ actor: string }>("SELECT actor FROM events WHERE kind = 'human.added' AND at >= ?", since).map((e) => e.actor.replace(/^human:/, "")),
              projects: [...names("project.added", "project"), ...names("project.created", "project")], agents: names("agent.added", "label") },
@@ -4423,7 +4497,7 @@ export class Hub {
       nobody_reading: h.stuck_sessions.length + h.unread_agents.length + h.unread_roles.length + h.unread_humans.length,
       dormant_sessions: h.dormant_sessions.length,
       roles_waiting: h.unread_roles.map((r) => ({ role: `${this.projectName(r.project)}/${r.role}`, n: r.n, oldest: r.oldest, state: r.state })),
-      machines, asks, invites, pushes: h.pushes,
+      machines, asks, invites, pushes: h.pushes, dialogs_refused: h.dialogs_refused,
     };
   }
 

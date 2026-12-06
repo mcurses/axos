@@ -4,7 +4,7 @@ This is the contract between a hub and a client. The Claude Code plugin is one c
 script can be another. Everything here is derived from the hub's code (`src/server.ts`, `src/mcp.ts`, `src/hub.ts`,
 `src/render.ts`, `src/version.ts`). Settings are in [CONFIG.md](CONFIG.md).
 
-Current numbers: hub release `0.36.0`, protocol `1`.
+Current numbers: hub release `0.38.0`, protocol `1`.
 
 A client needs only HTTP and JSON. The minimum is a bearer token and `POST /mcp`. Sessions, hooks and the event
 stream are optional extras that make messages arrive without polling.
@@ -486,7 +486,9 @@ the main seat may follow (below).
 Response: `{"context": "<text>", "labels": [...]}` with 200. `""` means nothing to show. `labels` (start and check, in a
 project): the roles the session holds there as its terminal tab shows them, its own main seat as `main` and first, at
 most four, each at most 24 characters; the plugin hands them to the person's outlet (`outlet` in docs/CONFIG.md) when
-they change.
+they change. Since 0.38.0, start and check in a project also carry `main` (`"self"`: this session holds its person's main
+seat; `"other"`: another session that is online does; `"none"`: nobody reachable does) and `person` (the connection's
+person). The plugin keeps them to decide whether a question dialog may open in this terminal; a client may ignore both.
 Failures: `{"error": "…"}` with 400.
 
 | Event | Effect |
@@ -494,6 +496,7 @@ Failures: `{"error": "…"}` with 400.
 | `start` | Session began or resumed. Without a project it returns `""`. Otherwise syncs roles, then returns a short orientation (who this session is, how many others are active, who holds which role) followed by unshown messages. |
 | `check` | Before a prompt, after tool calls, at stop. Syncs roles if the session has a project, then returns up to 20 unshown messages, marking them shown. `""` when nothing is waiting. |
 | `end` | Ends the session (see Authentication). Returns `""`. |
+| `refused` | The client turned away a question dialog in this session's terminal (its person had not typed there lately). Counted in the connection's project, at most once a minute per session, no text; the operator's health shows the total per project, with the main seats taken within half an hour after one. Returns `""`. (0.38.0) |
 | `failure` | A turn ended on an API error (Claude Code's StopFailure hook): `error` (its type) and `text` (the error line shown, at most 500 characters). `rate_limit`, `billing_error`, `account_on_hold`, `authentication_failed` and `oauth_org_not_allowed` mark the session as one that cannot read: until the reset the line names (`resets Nov 24, 3am (UTC)`), else until a hook shows it working, at most 7 days. Other types change nothing. Returns `""`. (0.27.0) |
 
 `remote: true|false` on a `start` or `check` (not with `wake`) says whether the host's remote-control connection is on
@@ -883,7 +886,15 @@ the operator withdrew the origin).
 A view follows its group (0.36.0) when its address holds `{projects}` in the path, query or fragment (the fragment
 never reaches the other site's server): each time the page reads its state, the hub writes there the group's projects
 as `owner/project`, comma-separated, in the group's order, only projects the person is in. Who fills the group decides
-which names reach the other site: the person on the page, or any of their sessions through `axos group set`. The other tool never learns the group's name or id. Such a view must be under a
+which names reach the other site.
+
+A project placed by `axos group set` (0.37.0) joins the group at once, so the person's sidebar shows it, but the hub
+cannot tell the person's drag from a session calling the same command. It is marked with the machine it came from,
+and a following view leaves it out until the person taps "Show in views" on the page, where pending placements show
+as one line per group with a count. A move within the same group keeps the mark as it was; a removal by command takes
+effect at once. Per view, the page can set "take projects added by command without asking" (off by default, page
+login only): such a view takes them at once, and they stay listed as added by command until the person confirms.
+`/ui/api/state` gives each group `by_command: [{project, by}]` and each view `takes_commands`. The other tool never learns the group's name or id. Such a view must be under a
 group: added at the top of the page or moved there it is refused, and deleting the group deletes it. `slots` then
 carries `template` (the address as typed) beside `address` (the composed one); a fixed view has `template: null`.
 The page's CSP names exactly the person's framed origins in `frame-src`
