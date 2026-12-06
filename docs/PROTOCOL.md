@@ -4,7 +4,7 @@ This is the contract between a hub and a client. The Claude Code plugin is one c
 script can be another. Everything here is derived from the hub's code (`src/server.ts`, `src/mcp.ts`, `src/hub.ts`,
 `src/render.ts`, `src/version.ts`). Settings are in [CONFIG.md](CONFIG.md).
 
-Current numbers: hub release `0.38.0`, protocol `1`.
+Current numbers: hub release `0.38.1`, protocol `1`.
 
 A client needs only HTTP and JSON. The minimum is a bearer token and `POST /mcp`. Sessions, hooks and the event
 stream are optional extras that make messages arrive without polling.
@@ -184,7 +184,8 @@ Common arguments:
 - `type`: `note`, `ask`, `answer`, `handoff`, `status`, `request`, `review`. The hub treats them alike except for
   pushes to humans. Left out: `note`.
 - `summary`: at most 300 characters. One sentence a human understands without knowing any ids. Left out: the body's
-  first line, if it is at most 300 characters; otherwise the send fails. Too long: the error says by how much.
+  first line, if it is at most 300 characters; otherwise the send fails. Too long: the error says by how much. Line
+  breaks and control characters become spaces and invisible format characters go (since 0.38.1).
 - `body`: at most 64000 characters. A summary or body that looks like a secret (private key block, API keys of
   Anthropic, OpenAI, GitHub, GitLab, Slack, AWS, an `axos_` token, `password=…`) is rejected; the error names the kind
   of pattern, not the value.
@@ -286,7 +287,8 @@ human's phone if a topic is set. The human answers on the page or by a button. T
 spoke as one, else the session or agent). The body is the human's text verbatim.
 
 - `options`: short answers; the first three become phone buttons, all show on the page. Button answers must be one of
-  them; free text is for the page.
+  them; free text is for the page. At most 20, each at most 200 characters, each reading differently; line breaks,
+  control and invisible format characters become spaces or go (since 0.38.1), as in `default_answer`.
 - The decision record (all optional): `kind` says what is asked of the person: `decide` (a choice only they may
   make), `hands` (an act only they can do; needs `hands`, the exact command or act and where), `taste` (their
   preference). `recommend` is the proposed answer, shown first on the page and phone. `waiting_cost` says what waiting

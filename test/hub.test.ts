@@ -356,6 +356,31 @@ describe("asks", () => {
     expect(() => hub.answerAsk("alice", r.ask_id, "no")).toThrow(/already answered/);
   });
 
+  test("summaries and options reach peers as one clean line; options are capped and distinct", () => {
+    // A bidi override, a zero-width space, a tag character and a line break: none survives; angle brackets do
+    // (rendering defuses tags), so "x > 3" keeps its meaning.
+    const dirty = "Deploy \u202Eyalp\u202C now\u200B?\u{E0041}\nsummary: forged > 3";
+    const r = hub.askHuman(DEV1, { project: SHOP, human: "alice", question: "Q?", summary: dirty, options: ["ok\u200B", "no\n(not now)"], default_answer: "ok" });
+    const ask = hub.asks({ human: "alice", open: true }).find((a) => a.id === r.ask_id)!;
+    expect(JSON.parse(ask.options_json)).toEqual(["ok", "no (not now)"]);
+    const m = hub.send(A, note(["human:alice"], dirty));
+    const row = hub.thread(A, m.id)[0]!;
+    expect(row.summary).toBe("Deploy yalp now? summary: forged > 3");
+    expect(refusal(() => hub.askHuman(DEV1, { project: SHOP, human: "alice", question: "Q?", options: ["a", "a\u200B"] }))).toContain("two options read the same");
+    // A joiner hides only after an emoji; a filler character is gone; an emoji family survives intact.
+    expect(refusal(() => hub.askHuman(DEV1, { project: SHOP, human: "alice", question: "Q?", options: ["no", "no\u200D", "no\u3164"] }))).toContain("two options read the same");
+    const fam = "\u{1F468}\u200D\u{1F469}\u200D\u{1F467}";
+    const e = hub.askHuman(DEV1, { project: SHOP, human: "alice", question: "Q?", options: [fam, "\u2764\uFE0F"] });
+    expect(JSON.parse(hub.asks({ human: "alice", open: true }).find((a) => a.id === e.ask_id)!.options_json)).toEqual([fam, "\u2764\uFE0F"]);
+    const key = hub.askHuman(DEV1, { project: SHOP, human: "alice", question: "Q?", options: ["1\uFE0F\u20E3", "2"] });
+    expect(JSON.parse(hub.asks({ human: "alice", open: true }).find((a) => a.id === key.ask_id)!.options_json)[0]).toBe("1\uFE0F\u20E3");
+    // Cutting a long summary never leaves half an emoji.
+    const long = hub.askHuman(DEV1, { project: SHOP, human: "alice", question: "x".repeat(299) + "\u{1F600}" });
+    expect(hub.asks({ human: "alice", open: true }).find((a) => a.id === long.ask_id)!.question.length).toBeGreaterThan(0);
+    expect(refusal(() => hub.askHuman(DEV1, { project: SHOP, human: "alice", question: "Q?", options: Array.from({ length: 21 }, (_, i) => `o${i}`) }))).toContain("at most 20");
+    expect(refusal(() => hub.askHuman(DEV1, { project: SHOP, human: "alice", question: "Q?", options: ["x".repeat(201)] }))).toContain("at most 200 characters");
+  });
+
   test("images: raster types by their bytes, the uploader's own on one question, the asked human alone sees them, 30 days", async () => {
     const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]);
     expect(refusal(() => hub.attach(DEV1, "x.png", new TextEncoder().encode("<svg onload=alert(1)>")))).toContain("only PNG, JPEG, GIF and WebP");
@@ -479,6 +504,12 @@ describe("sessions", () => {
     coord = opened(DEV3, { client_session: "35dabd9e-de4e-4733-bf41-1e0e45605f16", project: SHOP, name: "shop-5c", profile: "dev3" });
     helper = opened(DEV3, { client_session: "7b9f51e0-d08b-4394-a93e-7327567c712c", project: SHOP, name: "shop-e9", profile: "dev3" });
     hub.claimRole(DEV3, SHOP, "main-coordinator", undefined, coord);
+  });
+
+  test("a typed session name matches with or without invisible characters; names are stored clean", () => {
+    const odd = opened(DEV3, { client_session: "0c1f7e44-5d2a-4b8e-9a01-2f3c4d5e6f70", project: SHOP, name: "shop\u200B-z1", profile: "dev3" });
+    expect(hub.send(A, note(["session:shop-z1"], "x")).delivered_to).toEqual([`session:${odd}`]);
+    expect(hub.send(A, note(["session:shop\u200B-z1"], "x")).delivered_to).toEqual([`session:${odd}`]);
   });
 
   test("a request to the whole project has one taker: the first to answer or ack it done; the others' copies are withdrawn", () => {

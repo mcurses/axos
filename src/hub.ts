@@ -343,10 +343,29 @@ function newSecret(prefix: string): string {
   return `${prefix}_${randomBytes(24).toString("base64url")}`;
 }
 
+// Characters a reader cannot see that can still change what text means or how it reads (bidi overrides, zero-width
+// and tag characters, blank fillers, variation selectors); the emoji selector stays only after an emoji, the joiner
+// only between two (security reads 2026-12-06). Used by oneLine and cleanLine, so every summary and option a peer reads passes it.
+function dropInvisible(s: string): string {
+  return s.replace(/(?![\u200d\ufe0f])\p{Cf}|[\u034f\u115f\u1160\u3164\uffa0\u2800\ufe00-\ufe0e\u{e0100}-\u{e01ef}]/gu, "")
+    .replace(/([0-9#*]\ufe0f(?=\u20e3)|\p{Extended_Pictographic}\ufe0f?(?:\u200d(?=\p{Extended_Pictographic}))?)|[\u200d\ufe0f]+/gu, (_m, keep?: string) => keep ?? "");
+}
+// Cut to at most max UTF-16 units without leaving half an emoji.
+function cut(s: string, max: number): string {
+  return s.length <= max ? s : s.slice(0, max).replace(/[\ud800-\udbff]$/, "").replace(/[\u200d\ufe0f]+$/, "");
+}
+// A summary or an ask option, as peers read it: one line, nothing invisible. Angle brackets stay: rendering defuses
+// tags, so "x > 3" keeps its meaning.
+export function cleanLine(s: string): string {
+  return dropInvisible(s.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, " ")).replace(/ {2,}/g, " ").trim();
+}
+const MAX_OPTIONS = 20;
+const MAX_OPTION = 200;
+
 // Peer-supplied short text (session names, role descriptions, lease notes) ends up in other people's model context:
 // one line, no markup, bounded.
 export function oneLine(s: string, max: number): string {
-  return s.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, " ").replace(/[<>]/g, "").trim().slice(0, max);
+  return cut(dropInvisible(s.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, " ")).replace(/[<>]/g, "").trim(), max);
 }
 
 const PROJECT_ID = /\bprj_[0-9a-z]{10}\b/g;
@@ -2592,12 +2611,16 @@ export class Hub {
       const k = /^(.+)#([0-9a-z]{8})$/.exec(ref);
       if (k) ref = `${this.agentId(k[1]!) ?? k[1]}#${k[2]}`;
       // The message's own project first; a linked project's session only when none here matches.
+      // A name is stored cleaned (oneLine); a typed one matches with or without invisible characters.
+      const typed = ref;
+      const clean = oneLine(ref, 200);
+      const named = (x: { key: string; name: string | null }) => x.key === typed || x.name === typed || x.name === clean;
       let live = this.liveSessions(project, true);
-      if (!live.some((x) => x.key === ref || x.name === ref)) {
-        const there = this.linkedProjects(project).flatMap((p) => this.liveSessions(p, true)).filter((x) => x.key === ref || x.name === ref);
+      if (!live.some(named)) {
+        const there = this.linkedProjects(project).flatMap((p) => this.liveSessions(p, true)).filter(named);
         if (there.length) live = there;
       }
-      let hit = live.filter((x) => x.key === ref || x.name === ref);
+      let hit = live.filter(named);
       if (!hit.length) {
         // A name it had before a restart renamed it.
         const before = [project, ...this.linkedProjects(project)].flatMap((p) => this.liveSessions(p))
@@ -2713,7 +2736,7 @@ export class Hub {
       quotes = this.humanOf(actor.id);
     }
     if (!MESSAGE_TYPES.includes(input.type)) throw new AxosError(`type must be one of ${MESSAGE_TYPES.join(", ")}`);
-    const summary = input.summary.trim();
+    const summary = cleanLine(input.summary);
     const body = input.body ?? "";
     if (!summary) throw new AxosError("summary is required: one sentence saying what this means, readable without knowing any ids");
     if (summary.length > MAX_SUMMARY) throw new AxosError(`summary is ${summary.length} characters, ${summary.length - MAX_SUMMARY} over the limit of ${MAX_SUMMARY}; shorten it and put detail in body`);
@@ -3025,7 +3048,7 @@ export class Hub {
     // What send() would refuse at the due time is refused now, while the sender is there to fix it (2026-11-23: a
     // 386-character summary was held, then refused at 07:30 with nobody told).
     if (!MESSAGE_TYPES.includes(input.type)) throw new AxosError(`type must be one of ${MESSAGE_TYPES.join(", ")}`);
-    const summary = (input.summary ?? "").trim();
+    const summary = cleanLine(input.summary ?? "");
     if (!summary) throw new AxosError("summary is required: one sentence saying what this means, readable without knowing any ids");
     if (summary.length > MAX_SUMMARY) throw new AxosError(`summary is ${summary.length} characters, ${summary.length - MAX_SUMMARY} over the limit of ${MAX_SUMMARY}; shorten it and put detail in body`);
     if ((input.body ?? "").length > MAX_BODY) throw new AxosError(`body is ${(input.body ?? "").length} characters; the limit is ${MAX_BODY}, link to a git file instead`);
@@ -3986,7 +4009,11 @@ export class Hub {
     // A card ask is answered by the person, on the card or here; it never settles itself by a date.
     if (card && (input.default_answer !== undefined || input.deadline_s)) throw new AxosError("card cannot go with default_answer or deadline_s: the person answers a card ask themselves");
     const images = this.unclaimedImages(agentId, input.images ?? []);
-    const options = input.options ?? [];
+    const options = (input.options ?? []).map(cleanLine);
+    if (options.length > MAX_OPTIONS) throw new AxosError(`${options.length} options; at most ${MAX_OPTIONS}`);
+    if (options.some((o) => !o || o.length > MAX_OPTION)) throw new AxosError(`every option needs text, at most ${MAX_OPTION} characters each`);
+    if (new Set(options).size !== options.length) throw new AxosError("two options read the same; make each one different");
+    if (input.default_answer !== undefined) input = { ...input, default_answer: cleanLine(input.default_answer) };
     if (input.default_answer !== undefined && options.length && !options.includes(input.default_answer)) {
       throw new AxosError("default_answer must be one of options");
     }
@@ -4006,7 +4033,7 @@ export class Hub {
     const askerHuman = (this.db.query("SELECT human FROM agents WHERE id = ?").get(agentId) as { human: string }).human;
     // What another person's agent proposes is marked as theirs: AXOS has not checked it.
     const by = askerHuman === input.human ? "" : ` (suggested by ${askerHuman}'s agent, not checked by AXOS)`;
-    const summary = (input.summary ?? input.question).trim().slice(0, MAX_SUMMARY);
+    const summary = cut(cleanLine(input.summary ?? input.question), MAX_SUMMARY);
     const body = [input.question,
       decision.kind ? `\nKind: ${decision.kind === "hands" ? "needs your hands" : decision.kind === "taste" ? "your taste" : "your decision"}` : "",
       decision.recommend ? `\nRecommended${by}: ${decision.recommend}` : "",
@@ -4046,7 +4073,7 @@ export class Hub {
     const images = this.askImages(askId).length;
     const summary = this.getMessage(a.message_id)?.summary ?? a.question;
     const link = this.publicUrl ? `${this.publicUrl}/a/${askId}/${this.askSignature(askId)}` : "";
-    const actions: PushAction[] = link ? options.slice(0, 3).map((o) => ({ label: o.slice(0, 40), url: link, body: o })) : [];
+    const actions: PushAction[] = link ? options.slice(0, 3).map((o) => ({ label: cut(o, 40), url: link, body: o })) : [];
     const tail = (options.length > 3 ? `\n(${options.length - 3} more options on the page)` : "") +
       (images ? `\n(${images === 1 ? "an image" : `${images} images`} on the page)` : "") +
       (decisionOf(a).recommend ? `\nRecommended${this.askerHuman(a) === a.human ? "" : ` (suggested by ${this.askerHuman(a)}'s agent, not checked by AXOS)`}: ${decisionOf(a).recommend}` : "") +
