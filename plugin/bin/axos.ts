@@ -375,7 +375,9 @@ const PROMPTS_MS = 6 * 3_600_000;
 // Claude Code also delivers what the harness injects as a "prompt": channel wake-ups (which carry peer messages), task
 // notifications, teammate messages, system reminders. None of it was typed by the person: a prompt that is such a block
 // is not recorded, and such blocks inside a typed prompt are cut out before it is. (Security re-check of 2026-10-30.)
-const HARNESS_TAGS = "channel|task-notification|teammate-message|system-reminder|command-[a-z-]+|local-command-[a-z-]+|axos-message|axos-digest";
+// A message another Claude Code session sends to this one also arrives as a prompt (hooks docs, UserPromptSubmit):
+// its wrappers are on the list too (2026-12-06).
+const HARNESS_TAGS = "channel|task-notification|teammate-message|cross-session-message|agent-message|system-reminder|command-[a-z-]+|local-command-[a-z-]+|axos-message|axos-digest";
 // What the person pastes into a prompt (Claude Code wraps it as a pasted block; dictation tools paste too) is their
 // own act and stays, without the wrapper: the tags would otherwise glue themselves to the first and last pasted line and
 // no whole-line quote of them could match (fabric session, 2026-11-01).
