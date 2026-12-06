@@ -4,9 +4,40 @@ import { AxosError, decisionOf, Hub, MESSAGE_TYPES, oneLine } from "./hub.ts";
 import { parseDevice } from "./webpush.ts";
 
 // The humans' page: a React app (web/, built into web/dist) and the JSON it reads and posts under /ui/api.
-// Login: open /ui?key=<ui key> once; the key moves into a SameSite=Strict cookie scoped to /ui.
+// Login: open /ui?key=<ui key> once; the key moves into a SameSite=Strict cookie.
 
+// Over https the cookie is `__Host-axos_ui` (Path=/, no Domain): a sibling subdomain cannot plant or overwrite it, which
+// SameSite does not prevent, since sibling subdomains are the same site (security reads, 2026-12-06). Plain http
+// (tests, a local hub) keeps the old name. A browser's old `axos_ui` cookie is taken once and moved, for one week, and
+// never when the request carries two of them (one may be planted with a longer path). A program (no Sec-Fetch-Site;
+// so also Safari before 16.4, an accepted risk) may keep sending the old name.
 const COOKIE = "axos_ui";
+const HOST_COOKIE = "__Host-axos_ui";
+const LEGACY_UNTIL = Date.parse("2026-12-13T00:00:00Z");
+const MAX_AGE = 31536000;
+
+function isHttps(req: Request, url: URL): boolean {
+  return url.protocol === "https:" || req.headers.get("x-forwarded-proto") === "https";
+}
+
+export function loginCookie(key: string, https: boolean): string {
+  return https
+    ? `${HOST_COOKIE}=${encodeURIComponent(key)}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=${MAX_AGE}`
+    : `${COOKIE}=${encodeURIComponent(key)}; Path=/ui; HttpOnly; SameSite=Strict; Max-Age=${MAX_AGE}`;
+}
+
+// The login key this request carries, and whether it came under the old name from a browser (then it is moved).
+export function loginKey(req: Request, https: boolean, now = Date.now()): { key: string; move: boolean } | null {
+  if (!https) { const k = cookie(req, COOKIE); return k ? { key: k, move: false } : null; }
+  const k = cookie(req, HOST_COOKIE);
+  if (k) return { key: k, move: false };
+  const browser = !!req.headers.get("sec-fetch-site");
+  if (browser && now >= LEGACY_UNTIL) return null;
+  if (browser && cookies(req, COOKIE) > 1) return null;
+  const old = cookie(req, COOKIE);
+  if (!old) return null;
+  return browser ? { key: old, move: true } : { key: old, move: false };
+}
 // AXOS_WEB_DIST points elsewhere (tests, a separately built page).
 const dist = () => resolve(process.env.AXOS_WEB_DIST ?? resolve(import.meta.dir, "..", "web", "dist"));
 
@@ -38,7 +69,9 @@ function esc(s: string): string {
 // (a page sent without a referrer); only a URL whose host is ours passes, anything else is "bad origin".
 function sameOrigin(req: Request): boolean {
   const origin = req.headers.get("origin");
-  if (!origin) return true;
+  // No Origin: a browser still says where the request came from in Sec-Fetch-Site; anything but our own origin (or a
+  // typed address) is refused. A client that sends neither is not a browser another site could drive.
+  if (!origin) { const site = req.headers.get("sec-fetch-site"); return !site || site === "same-origin" || site === "none"; }
   const host = req.headers.get("x-forwarded-host") ?? req.headers.get("host");
   if (!host) return true;
   try { return new URL(origin).host === host; } catch { return false; }
@@ -47,9 +80,13 @@ function sameOrigin(req: Request): boolean {
 function cookie(req: Request, name: string): string | null {
   for (const part of (req.headers.get("cookie") ?? "").split(/;\s*/)) {
     const i = part.indexOf("=");
-    if (i > 0 && part.slice(0, i) === name) return decodeURIComponent(part.slice(i + 1));
+    if (i > 0 && part.slice(0, i) === name) { try { return decodeURIComponent(part.slice(i + 1)); } catch { return null; } }
   }
   return null;
+}
+
+function cookies(req: Request, name: string): number {
+  return (req.headers.get("cookie") ?? "").split(/;\s*/).filter((p) => p.slice(0, p.indexOf("=")) === name).length;
 }
 
 function json(body: unknown, status = 200): Response {
@@ -59,12 +96,36 @@ function json(body: unknown, status = 200): Response {
 }
 
 export async function handleUi(hub: Hub, req: Request, url: URL): Promise<Response> {
+  const res = await page(hub, req, url);
+  const carried = loginKey(req, isHttps(req, url));
+  // An old-name browser cookie that still logs in moves to the __Host- name, unless this response sets a login itself.
+  if (carried?.move && hub.authenticateLogin(carried.key) && !res.headers.has("set-cookie")) {
+    const h = new Headers(res.headers);
+    h.append("Set-Cookie", loginCookie(carried.key, true));
+    h.append("Set-Cookie", `${COOKIE}=; Path=/ui; HttpOnly; Secure; SameSite=Strict; Max-Age=0`);
+    return new Response(res.body, { status: res.status, statusText: res.statusText, headers: h });
+  }
+  return res;
+}
+
+async function page(hub: Hub, req: Request, url: URL): Promise<Response> {
   const key = url.searchParams.get("key");
   if (key && url.pathname === "/ui") {
     if (!hub.authenticateHuman(key)) return new Response("unknown key\n", { status: 401 });
-    const secure = url.protocol === "https:" || req.headers.get("x-forwarded-proto") === "https" ? "; Secure" : "";
+    // Another site may send a browser here with its own key (login fixation): such a request gets a confirm page whose
+    // POST, from our own origin, sets the cookie. A typed or pasted link (Sec-Fetch-Site none) logs in at once.
+    const site = req.headers.get("sec-fetch-site");
+    const direct = !site || site === "none" || site === "same-origin";
+    if (req.method === "POST" ? !sameOrigin(req) : !direct) {
+      if (req.method === "POST") return new Response("bad origin\n", { status: 403 });
+      const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="referrer" content="same-origin">
+<title>Log in to AXOS</title><style>body{font:17px/1.5 -apple-system,system-ui,sans-serif;max-width:480px;margin:3em auto;padding:0 16px}button{font:inherit;padding:10px 18px;border-radius:8px;border:1px solid #888;background:#171717;color:#fff}
+@media(prefers-color-scheme:dark){body{background:#000;color:#f5f5f7}button{background:#f5f5f7;color:#000}}</style></head>
+<body><h1>AXOS</h1><p>A link from another site wants to log this device in to AXOS. Only continue if you opened your own page link.</p><form method="post"><button type="submit">Log in</button></form></body></html>`;
+      return new Response(html, { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "Referrer-Policy": "same-origin", "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'" } });
+    }
     return new Response(null, { status: 303, headers: {
-      Location: "/ui", "Set-Cookie": `${COOKIE}=${encodeURIComponent(key)}; Path=/ui; HttpOnly; SameSite=Strict; Max-Age=31536000${secure}`,
+      Location: "/ui", "Set-Cookie": loginCookie(key, isHttps(req, url)),
     } });
   }
   // A one-time login link (from `axos join`, or made on a device that is logged in): this device gets a key of its own.
@@ -85,9 +146,8 @@ export async function handleUi(hub: Hub, req: Request, url: URL): Promise<Respon
     if (!sameOrigin(req)) return plain("bad origin", 403);
     try {
       const r = hub.redeemLoginLink(login[1]!, deviceLabel(req.headers.get("user-agent") ?? ""));
-      const secure = url.protocol === "https:" || req.headers.get("x-forwarded-proto") === "https" ? "; Secure" : "";
-      return new Response(null, { status: 303, headers: {
-        Location: "/ui", "Set-Cookie": `${COOKIE}=${encodeURIComponent(r.key)}; Path=/ui; HttpOnly; SameSite=Strict; Max-Age=31536000${secure}`,
+        return new Response(null, { status: 303, headers: {
+        Location: "/ui", "Set-Cookie": loginCookie(r.key, isHttps(req, url)),
       } });
     } catch (e) {
       if (e instanceof AxosError) return plain(e.message, 410);
@@ -102,10 +162,9 @@ export async function handleUi(hub: Hub, req: Request, url: URL): Promise<Respon
       const forwarded = (req.headers.get("x-forwarded-for") ?? "").split(",").map((x) => x.trim()).filter(Boolean);
       const client = req.headers.get("x-real-ip") || forwarded.at(-1) || "direct";
       const r = hub.redeemLoginCode(String(b.code ?? ""), deviceLabel(req.headers.get("user-agent") ?? ""), client);
-      const secure = url.protocol === "https:" || req.headers.get("x-forwarded-proto") === "https" ? "; Secure" : "";
-      return new Response(JSON.stringify({ ok: true }), { headers: {
+        return new Response(JSON.stringify({ ok: true }), { headers: {
         "Content-Type": "application/json", "Cache-Control": "no-store",
-        "Set-Cookie": `${COOKIE}=${encodeURIComponent(r.key)}; Path=/ui; HttpOnly; SameSite=Strict; Max-Age=31536000${secure}`,
+        "Set-Cookie": loginCookie(r.key, isHttps(req, url)),
       } });
     } catch (e) {
       if (e instanceof AxosError) return json({ error: e.message }, 401);
@@ -122,17 +181,16 @@ export async function handleUi(hub: Hub, req: Request, url: URL): Promise<Respon
       const forwarded = (req.headers.get("x-forwarded-for") ?? "").split(",").map((x) => x.trim()).filter(Boolean);
       const client = req.headers.get("x-real-ip") || forwarded.at(-1) || "direct";
       const r = hub.loginWithPassword(String(b.name ?? "").trim().toLowerCase(), String(b.password ?? ""), deviceLabel(req.headers.get("user-agent") ?? ""), client);
-      const secure = url.protocol === "https:" || req.headers.get("x-forwarded-proto") === "https" ? "; Secure" : "";
-      return new Response(JSON.stringify({ ok: true }), { headers: {
+        return new Response(JSON.stringify({ ok: true }), { headers: {
         "Content-Type": "application/json", "Cache-Control": "no-store",
-        "Set-Cookie": `${COOKIE}=${encodeURIComponent(r.key)}; Path=/ui; HttpOnly; SameSite=Strict; Max-Age=31536000${secure}`,
+        "Set-Cookie": loginCookie(r.key, isHttps(req, url)),
       } });
     } catch (e) {
       if (e instanceof AxosError) return json({ error: e.message }, 401);
       throw e;
     }
   }
-  const auth = hub.authenticateLogin(cookie(req, COOKIE) ?? "");
+  const auth = hub.authenticateLogin(loginKey(req, isHttps(req, url))?.key ?? "");
   const human = auth?.human ?? null;
 
   if (url.pathname.startsWith("/ui/api/")) {

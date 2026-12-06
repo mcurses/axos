@@ -2201,3 +2201,51 @@ test("mark all as read acks every update of the person's own mailbox, leaves ope
   expect(hub.receipts(hub.asks({ human: "mar", open: true }).find((a) => a.id === ask.ask_id)!.message_id)[0]!.acked_at).toBeNull();
   expect(hub.asks({ human: "mar", open: true }).map((a) => a.id)).toContain(ask.ask_id);
 });
+
+test("the page login over https is a __Host- cookie; an old browser cookie moves once; a cross-site write without Origin is refused (2026-12-06)", async () => {
+  const { loginCookie, loginKey } = await import("../src/ui.ts");
+  expect(loginCookie("k", true)).toStartWith("__Host-axos_ui=k; Path=/; HttpOnly; Secure; SameSite=Strict");
+  expect(loginCookie("k", false)).toStartWith("axos_ui=k; Path=/ui;");
+  const req = (cookie: string, browser = true) => new Request("https://hub.example/ui", { headers: { cookie, ...(browser ? { "sec-fetch-site": "same-origin" } : {}) } });
+  // The __Host- cookie wins over an old one a sibling subdomain may have planted.
+  expect(loginKey(req("axos_ui=planted; __Host-axos_ui=mine"), true)).toEqual({ key: "mine", move: false });
+  expect(loginKey(req("axos_ui=old"), true, Date.parse("2026-12-10"))).toEqual({ key: "old", move: true });
+  // Two old cookies (one planted with a longer path, sent first) move nothing; a malformed one does not break the page.
+  expect(loginKey(req("axos_ui=planted; axos_ui=victim"), true, Date.parse("2026-12-10"))).toBeNull();
+  expect(loginKey(req("axos_ui=%E0"), true, Date.parse("2026-12-10"))).toBeNull();
+  expect(loginKey(req("axos_ui=old"), true, Date.parse("2027-02-01"))).toBeNull();
+  expect(loginKey(req("axos_ui=prog", false), true, Date.parse("2027-02-01"))).toEqual({ key: "prog", move: false });
+  expect(loginKey(req("__Host-axos_ui=x"), false)).toBeNull();
+
+  const key = hub.addHuman("hosta").uiKey;
+  const https = { "x-forwarded-proto": "https", "sec-fetch-site": "same-origin" };
+  const moved = await fetch(`${base}/ui/api/state?peek=1`, { headers: { cookie: `axos_ui=${encodeURIComponent(key)}`, ...https } });
+  expect(moved.status).toBe(200);
+  const set = moved.headers.getSetCookie();
+  expect(set.some((c) => c.startsWith(`__Host-axos_ui=${encodeURIComponent(key)}; Path=/;`))).toBe(true);
+  expect(set.some((c) => c.startsWith("axos_ui=; Path=/ui;") && c.includes("Max-Age=0"))).toBe(true);
+  const after = await fetch(`${base}/ui/api/state?peek=1`, { headers: { cookie: `__Host-axos_ui=${encodeURIComponent(key)}`, ...https } });
+  expect(after.status).toBe(200);
+  expect(after.headers.getSetCookie()).toEqual([]);
+
+  const write = (h: Record<string, string>) => fetch(`${base}/ui/api/ack`, { method: "POST", body: JSON.stringify({ all: true }), headers: { cookie: `axos_ui=${encodeURIComponent(key)}`, "Content-Type": "application/json", ...h } });
+  expect((await write({ "sec-fetch-site": "same-site" })).status).toBe(403);
+  expect((await write({ "sec-fetch-site": "cross-site" })).status).toBe(403);
+  expect((await write({ "sec-fetch-site": "same-origin" })).status).toBe(200);
+  expect((await write({})).status).toBe(200);
+
+  // Another site sending the browser to /ui?key=… gets a confirm page, not a login; typed, it logs in at once.
+  const cross = await fetch(`${base}/ui?key=${encodeURIComponent(key)}`, { redirect: "manual", headers: { "sec-fetch-site": "cross-site" } });
+  expect(cross.status).toBe(200);
+  expect(cross.headers.getSetCookie()).toEqual([]);
+  expect(await cross.text()).toContain("another site");
+  const typed = await fetch(`${base}/ui?key=${encodeURIComponent(key)}`, { redirect: "manual", headers: { "sec-fetch-site": "none" } });
+  expect(typed.status).toBe(303);
+  expect(typed.headers.getSetCookie().length).toBe(1);
+  const forged = await fetch(`${base}/ui?key=${encodeURIComponent(key)}`, { method: "POST", redirect: "manual", headers: { origin: "https://evil.example" } });
+  expect(forged.status).toBe(403);
+  const confirmed = await fetch(`${base}/ui?key=${encodeURIComponent(key)}`, { method: "POST", redirect: "manual", headers: { origin: base } });
+  expect(confirmed.status).toBe(303);
+  const bad = await fetch(`${base}/ui/api/state?peek=1`, { headers: { cookie: "axos_ui=%E0", ...https } });
+  expect(bad.status).toBe(401);
+});
