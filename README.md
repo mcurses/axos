@@ -143,7 +143,7 @@ title it chooses.
 ## What other tools may rely on
 
 These names are a contract: a change to any of them is announced in the release notes and in `docs/PROTOCOL.md`
-before it lands, and the old form keeps working for at least one release.
+before it lands, and the old form keeps working for at least one release. The release notes are in [docs/releases/](docs/releases/).
 
 - The plugin id `axos@axos` (marketplace `axos`, plugin `axos`), so the channel flag
   `--dangerously-load-development-channels plugin:axos@axos` starts a Claude Code session that wakes on messages.

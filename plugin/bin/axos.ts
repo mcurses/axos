@@ -2192,6 +2192,8 @@ else if (cmd === "trust") {
        axos person invite <name> [--project <project>]     axos login-link (read-only, for a program)     axos trust     axos whoami (JSON)
        axos admin <command>       the hub's admin command on its server, over ssh (admin_ssh in the config)
        axos undelivered [--since <date>] [--json]   messages that reached no reader, and why (the operator's)
+       axos watch --role <owner>/<project>/<role> …   waits until a role of yours has mail nobody will read, and says why
+       axos group get | set       the person's page groups, JSON in and out, for another tool
        axos send --name <script> … | inbox --name <script> … | ask --name <script> … | asks [--json] | landed <remote>/<branch> | codex [<codex args>] | codex-bell --thread <id> | claude-bell --session <id>
        short forms: axos link <a> <b>… · axos unlink <a> <b>… · axos rename [<project>] <name>
        axos <command> --help says what a command does; axos send and inbox are for scripts, a person uses the page.
