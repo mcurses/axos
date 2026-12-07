@@ -2488,11 +2488,27 @@ describe("landings and subscriptions", () => {
 
   test("a commit that never lands: one message at expiry, with the note", () => {
     sub({ note: "keep review-545 until then" });
+    land({ head: "b".repeat(40), commits: [] }); // something else landed there meanwhile
+    mail(verifier);
     t += 24 * 3600_000 + 1;
     hub.sweep();
     const [m] = mail(verifier);
-    expect(m!.summary).toBe("Not landed: 3f9a1c2b7 did not reach gitlab/staging within 24 h; subscription 1 has ended");
+    expect(m!.summary).toBe("Not landed: 3f9a1c2b7 was in none of the landings reported on gitlab/staging within 24 h; subscription 1 has ended");
     expect(m!.body).toBe("Your note: keep review-545 until then");
+  });
+
+  test("a place nobody reports landings on: the subscriber is warned, and the expiry says it cannot tell", () => {
+    const r = sub({});
+    expect("unreported" in r && r.unreported).toBe(true);
+    t += 24 * 3600_000 + 1;
+    hub.sweep();
+    const [m] = mail(verifier);
+    expect(m!.summary).toContain("No answer: nothing reported a landing on gitlab/staging");
+    expect(m!.summary).toContain("cannot tell whether 3f9a1c2b7 is there");
+    expect(m!.summary).not.toContain("Not landed");
+    land({ head: "c".repeat(40), commits: [] });
+    const r2 = sub({ sha: "d".repeat(40) });
+    expect("unreported" in r2 && r2.unreported).toBe(false);
   });
 
   test("a subscription made as a role goes to the role, so the next holder gets it; a session's goes to its agent once it ended", () => {

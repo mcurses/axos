@@ -4,7 +4,7 @@ This is the contract between a hub and a client. The Claude Code plugin is one c
 script can be another. Everything here is derived from the hub's code (`src/server.ts`, `src/mcp.ts`, `src/hub.ts`,
 `src/render.ts`, `src/version.ts`). Settings are in [CONFIG.md](CONFIG.md).
 
-Current numbers: hub release `0.39.1`, protocol `1`.
+Current numbers: hub release `0.39.2`, protocol `1`.
 
 A client needs only HTTP and JSON. The minimum is a bearer token and `POST /mcp`. Sessions, hooks and the event
 stream are optional extras that make messages arrive without polling.
@@ -622,7 +622,10 @@ inherits it):
 - `subject` (not with `sha`): only landings whose subject contains it, in any case.
 - `replace`: the id of one's own open subscription; it ends (`replaced`) as this one opens, so a renewal never doubles.
 - `note` (at most 1000 characters; a longer one is refused, never cut) comes back in the message, so the session that wakes knows what the landing was for.
-- It expires after `hours` (default 24). The subscriber then gets one `status` message from `axos` saying so.
+- It expires after `hours` (default 24). The subscriber then gets one `status` message from `axos` saying so. For a
+  commit, it says "Not landed" only when landings were reported on that place meanwhile; with none it says "No answer":
+  the hub knows only what `axos landed` or a hook reports. The subscribe result warns when no landing was reported
+  there in 30 days (since 0.39.2).
 - A subscription for a commit that already landed (reported within the last 30 days) is answered at once and not opened.
 - At most 200 open subscriptions per mailbox. `unsubscribe` ends one; the subscriber may, or the agent behind its
   session from a later session, or the holder of its role.

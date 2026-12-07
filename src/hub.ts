@@ -3714,7 +3714,7 @@ export class Hub {
   // subject: only landings whose subject contains it. replace: one's own open subscription this one takes over from.
   subscribeLanding(agentId: string, input: { project: string; branch: string; sha?: string; remote?: string; repo?: string; note?: string; ttl_s?: number; as?: string; session?: string;
     subject?: string; replace?: number }):
-    { id: number; expires_at: number; replaced?: number } | { landed: LandingRow; sha: string } {
+    { id: number; expires_at: number; replaced?: number; unreported: boolean } | { landed: LandingRow; sha: string } {
     const subscriber = addr(this.seat(agentId, input.project, input.as, input.session));
     // Refused rather than cut: the note is an instruction to the subscriber's later self.
     if (input.note !== undefined && input.note.length > MAX_NOTE) {
@@ -3741,7 +3741,17 @@ export class Hub {
       return Number(res.lastInsertRowid);
     })();
     this.event(subscriber, "subscription.opened", input.project, { id, branch: w.branch, sha: w.sha, ...(input.replace !== undefined ? { replaced: input.replace } : {}) });
-    return { id, expires_at: t + ttl * 1000, ...(input.replace !== undefined ? { replaced: input.replace } : {}) };
+    // Whether anything reports landings there at all: a subscription only hears what `axos landed` (or a hook) reports.
+    const unreported = this.landingsOn(input.project, w, t - LANDINGS_KEPT_MS) === 0;
+    return { id, expires_at: t + ttl * 1000, ...(input.replace !== undefined ? { replaced: input.replace } : {}), unreported };
+  }
+
+  // How many landings were reported on a subscription's place (branch may be a pattern) since a time.
+  private landingsOn(project: string, w: { repo: string | null; remote: string | null; branch: string }, since: number): number {
+    return (this.db.query(
+      `SELECT COUNT(*) AS n FROM landings WHERE project = ? AND branch GLOB ? AND (? IS NULL OR remote IS NULL OR remote = ?)
+         AND (? IS NULL OR repo = ?) AND at >= ?`,
+    ).get(project, w.branch, w.remote, w.remote, w.repo, w.repo, since) as { n: number }).n;
   }
 
   // Its subscriber may end it: the session or the agent behind it (also from a later session), or the role's holder.
@@ -4480,7 +4490,10 @@ export class Hub {
       const span = x.expires_at - x.created_at;
       const after = span >= 3_600_000 ? `${Math.round(span / 3_600_000)} h` : `${Math.round(span / 60_000)} min`;
       this.systemMessage(x.project, this.liveBox(x.subscriber), "status",
-        x.sha ? `Not landed: ${x.sha.slice(0, 10)} did not reach ${where(x)} within ${after}; subscription ${x.id} has ended`
+        x.sha ? (this.landingsOn(x.project, x, x.created_at) === 0
+          // The hub knows only what is reported: with no report there, it cannot say the commit is missing.
+          ? `No answer: nothing reported a landing on ${where(x)} in the ${after} of subscription ${x.id}, so AXOS cannot tell whether ${x.sha.slice(0, 10)} is there; check with git (merge-base --is-ancestor). The subscription has ended`
+          : `Not landed: ${x.sha.slice(0, 10)} was in none of the landings reported on ${where(x)} within ${after}; subscription ${x.id} has ended`)
           : `Subscription ${x.id} to every landing on ${where(x)} has ended after ${after}; subscribe again to keep watching`,
         x.note ? `Your note: ${x.note}` : "");
     }

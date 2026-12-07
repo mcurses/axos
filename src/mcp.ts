@@ -465,7 +465,8 @@ export function buildMcpServer(hub: Hub, agent: AgentRow, conn: Connection = {},
     }
     return `Subscription ${r.id}: ${a.sha ? `one message when ${a.sha.slice(0, 10)} lands on ${at}` : `a message for every landing on ${at}`}` +
       `${a.subject?.trim() ? ` whose subject contains "${a.subject.trim()}"` : ""}, until ${when(r.expires_at)}.` +
-      `${r.replaced !== undefined ? ` Subscription ${r.replaced} has ended.` : ""}`;
+      `${r.replaced !== undefined ? ` Subscription ${r.replaced} has ended.` : ""}` +
+      `${r.unreported ? ` Note: no landing on ${at}${a.repo ? ` (${a.repo})` : ""} was reported to the hub in 30 days. It hears only what \`axos landed\` reports after a push there (a push hook or the landing script); without that this will end with no answer.` : ""}`;
   }));
 
   server.registerTool("unsubscribe", {
