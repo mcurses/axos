@@ -4,7 +4,7 @@ This is the contract between a hub and a client. The Claude Code plugin is one c
 script can be another. Everything here is derived from the hub's code (`src/server.ts`, `src/mcp.ts`, `src/hub.ts`,
 `src/render.ts`, `src/version.ts`). Settings are in [CONFIG.md](CONFIG.md).
 
-Current numbers: hub release `0.39.0`, protocol `1`.
+Current numbers: hub release `0.39.1`, protocol `1`.
 
 A client needs only HTTP and JSON. The minimum is a bearer token and `POST /mcp`. Sessions, hooks and the event
 stream are optional extras that make messages arrive without polling.
@@ -497,7 +497,8 @@ JSON, at most 65536 characters (`413`, or `400` if it is not JSON).
 
 `stop: true` on a `check` marks the call as the end of a turn (the plugin's Stop hook): a message in a thread where the
 session (or a role it holds) has sent a later message is then left unshown, so it does not hold the turn open; the
-next `check` shows it. So is a `low`-priority message.
+next `check` shows it. So is a `low`-priority message. The plugin's own line that the hub is unreachable or reachable
+again never goes out alone at a turn's end; it comes with the next prompt or delivery (plugin 0.26.3).
 
 A session's first `check` (not a wake-up, not a `stop`) answers with the start text when no earlier hook of that session, the
 `start` one included, reached the hub; a `start` that timed out or met the hub away is made up for once (since 0.31.4).

@@ -643,7 +643,7 @@ async function hook(kind: string): Promise<void> {
     await hookCall(id, "failure", false, { error: input.error, text }).catch(() => {});
     return;
   }
-  const state = readJson<{ last_check?: number; unreachable?: boolean; labels?: string[]; main?: string; person?: string; used?: boolean; present?: number }>(stateFile(id.sessionId)) ?? {};
+  const state = readJson<{ last_check?: number; unreachable?: boolean; labels?: string[]; main?: string; person?: string; used?: boolean; present?: number; status?: string }>(stateFile(id.sessionId)) ?? {};
   // A question dialog answered in this terminal: the person is at it, like a typed prompt (no-dialog build, L2).
   if (kind === "tool" && input.tool_name === "AskUserQuestion" && !process.env.AXOS_NO_PROMPT_LOG) {
     state.present = Date.now();
@@ -655,6 +655,11 @@ async function hook(kind: string): Promise<void> {
   }
   if (kind === "stop" && input.stop_hook_active) return;
   let context = "";
+  // The hub's own up/down line rides with the next prompt or delivery: alone at a turn's end it would stop the turn
+  // and re-prompt an unattended session for nothing (2026-12-07). Kept in the state file until it goes out.
+  // A (resumed) session starts from what the hub says now, not from an old up/down line.
+  if (kind === "start") state.unreachable = false;
+  let status = kind === "start" ? "" : state.status ?? "";
   try {
     // Whether the host's remote-control connection is on (Claude Code sets this variable for hooks while it is): on or
     // off goes to the hub, never the connection's id, so the person's page can point them to the host's own chat.
@@ -669,15 +674,19 @@ async function hook(kind: string): Promise<void> {
     // Cleared when an answer lacks them (an older hub after a rollback, a refused token): no stale refusal (M2).
     state.main = typeof r.main === "string" ? r.main : undefined;
     state.person = typeof r.person === "string" ? r.person : undefined;
-    if (state.unreachable && kind !== "end") context = ["AXOS hub is reachable again.", context].filter(Boolean).join("\n\n");
+    if (state.unreachable && kind !== "end") status = "AXOS hub is reachable again.";
     state.unreachable = false;
   } catch {
     // Say it once, not on every prompt.
-    if (!state.unreachable && kind !== "end") context = `AXOS hub (${id.c.url}) is unreachable; messages wait on the hub and arrive when it is back. To see whether it is up, open ${id.c.url} in a browser.`;
+    if (!state.unreachable && kind !== "end") status = `AXOS hub (${id.c.url}) is unreachable; messages wait on the hub and arrive when it is back. To see whether it is up, open ${id.c.url} in a browser.`;
     state.unreachable = true;
   }
   if (kind === "start" && context && !state.unreachable && wakeupOff() === true) context = `${context}\n${wakeupOffText()}`;
   if (adopted) context = [adopted, context].filter(Boolean).join("\n\n");
+  // A stop with nothing else to say keeps the status for the next prompt or delivery.
+  const sendStatus = !!status && kind !== "end" && (kind !== "stop" || !!context);
+  if (sendStatus) context = [status, context].filter(Boolean).join("\n\n");
+  state.status = sendStatus || kind === "end" ? undefined : status || undefined;
   state.last_check = Date.now();
   writeFileSync(stateFile(id.sessionId), JSON.stringify(state), { mode: 0o600 });
   if (!context || kind === "end") return;

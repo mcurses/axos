@@ -199,6 +199,25 @@ describe("hooks inside a subagent", () => {
   });
 });
 
+describe("the hub's up/down line", () => {
+  test("never alone at a turn's end: it waits for the next prompt", async () => {
+    const d = mkdtempSync(join(tmpdir(), "axos-status-"));
+    writeFileSync(join(d, "token"), "t\n");
+    writeFileSync(join(d, "config.json"), JSON.stringify({ url: "http://127.0.0.1:9", token_file: join(d, "token"), folders: [{ path: d, project: "alice/shop" }] }));
+    const run = async (kind: string, input: Record<string, unknown>) => {
+      const p = Bun.spawn(["bun", join(import.meta.dir, "..", "plugin", "bin", "axos.ts"), "hook", kind],
+        { cwd: d, env: { ...process.env, AXOS_CONFIG: join(d, "config.json"), XDG_STATE_HOME: d, TMPDIR: d, AXOS_NO_PROMPT_LOG: "1" }, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+      p.stdin.write(JSON.stringify(input));
+      p.stdin.end();
+      return (await new Response(p.stdout).text()).trim();
+    };
+    const sid = "5aba5aba-2222-3333-4444-555555555555";
+    expect(await run("stop", { session_id: sid, cwd: d })).toBe(""); // the hub went away during the turn: the stop stays quiet
+    expect(await run("prompt", { session_id: sid, cwd: d, prompt: "go on" })).toContain("unreachable"); // said with the next prompt
+    expect(await run("prompt", { session_id: sid, cwd: d, prompt: "again" })).toBe(""); // once
+  });
+});
+
 test("no dialog nobody sees: the window setting and the refusal", () => {
   expect(plugin.dialogWindow({})).toBe(10);
   expect(plugin.dialogWindow({ dialog_window_min: 0 })).toBe(0);
