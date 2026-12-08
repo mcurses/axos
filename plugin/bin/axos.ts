@@ -26,6 +26,8 @@
 //                        start Codex with the AXOS tools under a session of its own, woken when a message arrives
 //   axos codex-bell --thread <codex session> [--session <id>]
 //                        keep running beside an interactive Codex: when an AXOS message arrives, `codex queue` wakes it
+//   axos opencode-bell --thread <OpenCode session> [--session <id>] [--server <url>]
+//                        keep running beside `opencode serve`: when an AXOS message arrives, an idle OpenCode session is woken
 //
 // Configuration: ~/.config/axos/config.json (see plugin README). A folder belongs to a project through a "folders" entry
 // in the config (a folder path, or a git remote that `axos use` wrote), or through a committed .axos.json ({"hub": "<url>", "project": "<owner>/<name>", "id": "prj_…"}) at or
@@ -822,7 +824,7 @@ export function ringsFor(frame: string): boolean {
 }
 
 // wakes: told to the hub, so presence can say whether this session really wakes (null: not known).
-async function doorbell(connect: () => { url: string; headers: Record<string, string> } | null, ring: () => void, wakes: boolean | null = null): Promise<void> {
+async function doorbell(connect: () => { url: string; headers: Record<string, string> } | null, ring: (frame: string) => void, wakes: boolean | null = null): Promise<void> {
   let backoff = 2000;
   for (;;) {
     const to = connect();
@@ -845,7 +847,7 @@ async function doorbell(connect: () => { url: string; headers: Record<string, st
         while ((i = buf.indexOf("\n\n")) >= 0) {
           const frame = buf.slice(0, i);
           buf = buf.slice(i + 2);
-          if (ringsFor(frame)) ring();
+          if (ringsFor(frame)) ring(frame);
         }
       }
     } catch {
@@ -1272,6 +1274,210 @@ function codexRinger(codex: string, thread: string, log: (line: string) => void)
     const out = (code === 0 ? await new Response(r.stdout).text() : await new Response(r.stderr).text()).trim().split("\n").at(-1);
     log(`${new Date().toISOString()} ${code === 0 ? "nudged" : `codex queue failed (${code})`}: ${out}`);
   }, (e) => log(`${new Date().toISOString()} codex queue failed: ${e.message}`));
+}
+
+// Wake an idle OpenCode: listen to the mailbox the OpenCode session reads (same token, same x-axos-session) and, when a
+// message arrives, add a fixed line to that session through OpenCode's server API, queued behind whatever it is doing.
+// OpenCode then reads the message itself through its AXOS tools (named axos_inbox, axos_send, axos_ack when the MCP
+// server is called axos); no message text passes through here.
+export const OPENCODE_NUDGE = "AXOS: a new message is waiting for you. Read it with the axos_inbox tool, handle what concerns your work, " +
+  "reply with axos_send (re=<its id>) when there is something to say, and ack it with axos_ack.";
+
+export const OC_DEFAULT_SERVER = "http://127.0.0.1:4096"; // what `opencode serve` listens on without --port
+export const OC_POLL_MS = 3000; // how often a busy session is looked at
+export const OC_BUSY_MAX_MS = 15 * 60_000; // after this long busy, wake it anyway: the line is queued behind the running turn
+export const OC_MIN_GAP_MS = 30_000; // between two wakes
+export const OC_AFTER_MIN_MS = 15_000; // a wake turn never seen running counts as over after this
+export const OC_BACKOFF_MS = 5000; // after an OpenCode error, doubling to the maximum
+export const OC_BACKOFF_MAX_MS = 60_000;
+
+export interface OpencodeBellArgs { thread: string; session?: string; project?: string; server: string }
+
+// The arguments of `axos opencode-bell`. env supplies the server address when --server is not given.
+export function parseOpencodeBell(args: string[], env: Record<string, string | undefined>): OpencodeBellArgs {
+  args = [...args];
+  const opt = (name: string): string | undefined => {
+    const i = args.indexOf(name);
+    if (i < 0) return undefined;
+    const v = args[i + 1];
+    args.splice(i, 2);
+    return v;
+  };
+  const thread = opt("--thread"), session = opt("--session"), project = opt("--project"), server = opt("--server") ?? env.OPENCODE_SERVER_URL ?? OC_DEFAULT_SERVER;
+  if (!thread || args.length) {
+    throw new Error("usage: axos opencode-bell --thread <OpenCode session id> [--session <the x-axos-session OpenCode sends>] [--project <p>] [--server <url>]");
+  }
+  if (!/^ses_[A-Za-z0-9_]+$/.test(thread)) throw new Error("--thread must be the OpenCode session id (ses_…)");
+  if (session !== undefined && !/^[A-Za-z0-9-]{8,80}$/.test(session)) throw new Error("--session must be 8-80 letters, digits or '-', as OpenCode sends it");
+  let url: URL;
+  try {
+    url = new URL(server);
+  } catch {
+    throw new Error(`--server must be a URL like ${OC_DEFAULT_SERVER}`);
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") throw new Error(`--server must be a URL like ${OC_DEFAULT_SERVER}`);
+  return { thread, session, project, server: server.replace(/\/+$/, "") };
+}
+
+// HTTP Basic for OpenCode's server, from the environment (a password on the command line would show in ps). The server
+// reads OPENCODE_PASSWORD, else OPENCODE_SERVER_PASSWORD; its user name is always opencode. No password: no header.
+export function opencodeAuth(env: Record<string, string | undefined>): string | null {
+  const pw = env.OPENCODE_PASSWORD || env.OPENCODE_SERVER_PASSWORD;
+  if (!pw) return null;
+  return `Basic ${Buffer.from(`opencode:${pw}`).toString("base64")}`;
+}
+
+// GET /api/session/active answers {"data": {"<session id>": {"type": "running"}}}; an idle session is not listed.
+export function opencodeBusy(doc: unknown, thread: string): boolean {
+  const e = (doc as { data?: Record<string, { type?: string } | undefined> } | null)?.data?.[thread];
+  return !!e && e.type !== "idle";
+}
+
+// What the bell remembers between rings.
+export interface OcWakeState {
+  lastWake: number | null; // when the last wake was sent
+  afterUnshown: number; // the hub's unshown count once the last wake turn was over (0: not known)
+  after: { since: number; sawBusy: boolean } | null; // the last wake turn, until it is over
+}
+export const newOcWakeState = (): OcWakeState => ({ lastWake: null, afterUnshown: 0, after: null });
+
+// Whether a frame that rang is worth a look. A hello with the same count as after the last wake is a reconnect
+// with the mail the session already ignored: waking it again would loop on every reconnect. Anything else counts.
+export function ocRingCounts(st: OcWakeState, frame: string): boolean {
+  if (!/^event: hello$/m.test(frame)) return true;
+  return Number(/"unshown":(\d+)/.exec(frame)?.[1] ?? 0) !== st.afterUnshown;
+}
+
+export type OcStep = { do: "skip" } | { do: "wait"; ms: number; busy: boolean } | { do: "wake" };
+
+// What to do about a ring, given what the hub (unshown; null when it could not say) and OpenCode (busy) show now.
+// since: when this ring was first looked at.
+export function ocDecide(st: OcWakeState, now: number, unshown: number | null, busy: boolean, since: number): OcStep {
+  if (unshown === 0) {
+    st.afterUnshown = 0; // read, so the next mail is new whatever the count
+    return { do: "skip" };
+  }
+  if (busy && now - since < OC_BUSY_MAX_MS) return { do: "wait", ms: OC_POLL_MS, busy: true };
+  if (st.lastWake !== null && now < st.lastWake + OC_MIN_GAP_MS) return { do: "wait", ms: st.lastWake + OC_MIN_GAP_MS - now, busy: false };
+  return { do: "wake" };
+}
+
+export function ocWoke(st: OcWakeState, now: number): void {
+  st.lastWake = now;
+  st.after = { since: now, sawBusy: false };
+}
+
+// Is the turn the last wake started over (or never seen, and long enough ago)? Then the count is the one to remember.
+export function ocAfterOver(st: OcWakeState, now: number, busy: boolean): boolean {
+  if (!st.after) return true;
+  st.after.sawBusy ||= busy;
+  const age = now - st.after.since;
+  return age >= OC_BUSY_MAX_MS || (!busy && (st.after.sawBusy || age >= OC_AFTER_MIN_MS));
+}
+
+export class OcError extends Error {
+  constructor(message: string, readonly status: number) { super(message); }
+}
+
+export interface OcDeps {
+  now: () => number;
+  sleep: (ms: number) => Promise<void>;
+  unshown: () => Promise<number | null>; // the hub's count; null when it cannot say (an older hub)
+  busy: () => Promise<boolean>;
+  wake: () => Promise<void>;
+  log: (line: string) => void;
+}
+
+// One ring, start to end: wait out a busy session and the gap since the last wake, wake it, remember the count after.
+// OpenCode errors are retried with a growing pause while the ring is open; 401 and 404 end it.
+export async function ocWakeRound(d: OcDeps, st: OcWakeState): Promise<void> {
+  const stamp = () => new Date(d.now()).toISOString();
+  const since = d.now();
+  let pause = OC_BACKOFF_MS, said = false;
+  for (;;) {
+    try {
+      const unshown = await d.unshown();
+      const step = ocDecide(st, d.now(), unshown, unshown === 0 ? false : await d.busy(), since);
+      if (step.do === "skip") return;
+      if (step.do === "wait") {
+        if (step.busy && !said) d.log(`${stamp()} working: waiting for it to be idle`);
+        said ||= step.busy;
+        await d.sleep(step.ms);
+        continue;
+      }
+      await d.wake();
+      ocWoke(st, d.now());
+      d.log(`${stamp()} woke it`);
+      for (;;) {
+        await d.sleep(OC_POLL_MS);
+        const busy = await d.busy().catch(() => false);
+        if (!ocAfterOver(st, d.now(), busy)) continue;
+        const after = await d.unshown().catch(() => null);
+        if (after !== null) st.afterUnshown = after;
+        st.after = null;
+        return;
+      }
+    } catch (e) {
+      const status = e instanceof OcError ? e.status : 0;
+      if (status === 401 || status === 404) {
+        d.log(`${stamp()} ${(e as Error).message}; giving up on this message`);
+        return;
+      }
+      d.log(`${stamp()} ${(e as Error).message}; trying again in ${pause / 1000}s`);
+      await d.sleep(pause);
+      pause = Math.min(pause * 2, OC_BACKOFF_MAX_MS);
+    }
+  }
+}
+
+async function opencodeBell(args: string[]): Promise<void> {
+  const a = parseOpencodeBell(args, process.env);
+  const c = config();
+  const t = c && token(c);
+  if (!c || !t) throw new Error(NOT_SET_UP);
+  const project = a.project ?? projectOf(c, process.cwd()).project;
+  if (!project) throw new Error("this folder belongs to no AXOS project; run it in the repo OpenCode works in, or say --project <p>");
+  const h: Record<string, string> = { Authorization: `Bearer ${t}`, "x-axos-profile": encodeURIComponent(profile()), "x-axos-project": encodeURIComponent(project) };
+  if (a.session) h["x-axos-session"] = a.session;
+  const auth = opencodeAuth(process.env);
+  const oc = async (method: string, path: string, body?: unknown): Promise<Response> => {
+    let r: Response;
+    try {
+      r = await fetch(`${a.server}${path}`, {
+        method,
+        headers: { ...(auth ? { Authorization: auth } : {}), ...(body === undefined ? {} : { "Content-Type": "application/json" }) },
+        body: body === undefined ? undefined : JSON.stringify(body),
+        signal: AbortSignal.timeout(10_000),
+      });
+    } catch (e) {
+      throw new OcError(`OpenCode at ${a.server} is not reachable: ${(e as Error).message}`, 0);
+    }
+    if (r.status === 401) throw new OcError(`OpenCode at ${a.server} wants a password: set OPENCODE_SERVER_PASSWORD (or OPENCODE_PASSWORD) to the one it was started with`, 401);
+    if (r.status === 404) throw new OcError(`no OpenCode session ${a.thread} on ${a.server}`, 404);
+    if (!r.ok) throw new OcError(`OpenCode ${method} ${path}: HTTP ${r.status}`, r.status);
+    return r;
+  };
+  await oc("GET", `/api/session/${a.thread}`); // fail now, not at the first message
+  console.error(`Listening for AXOS messages of ${a.session ? `session ${a.session}` : "this machine's agent"} in ${project}; waking OpenCode session ${a.thread} on ${a.server}.`);
+  const hub = c.url.replace(/\/$/, "");
+  const d: OcDeps = {
+    now: Date.now,
+    sleep: (ms) => Bun.sleep(ms),
+    unshown: async () => {
+      try {
+        const res = await fetch(`${hub}/api/unshown`, { headers: h, signal: AbortSignal.timeout(TIMEOUT_MS) });
+        return res.ok ? ((await res.json()) as { unshown: number }).unshown : null; // an older hub: wake anyway
+      } catch {
+        return null;
+      }
+    },
+    busy: async () => opencodeBusy(await (await oc("GET", "/api/session/active")).json(), a.thread),
+    wake: async () => void (await oc("POST", `/api/session/${a.thread}/synthetic`, { text: OPENCODE_NUDGE, delivery: "queue" })),
+    log: (line) => console.error(line),
+  };
+  const st = newOcWakeState();
+  const ring = ringer(() => ocWakeRound(d, st), (e) => d.log(`${new Date().toISOString()} wake failed: ${e.message}`));
+  await doorbell(() => ({ url: c.url, headers: h }), (frame) => { if (ocRingCounts(st, frame)) ring(); }, true);
 }
 
 // Wake an idle Claude background session (`claude --bg`), where the development channel does not run (a session's report,
@@ -2076,6 +2282,9 @@ const HELP: Record<string, string> = {
   the watch, so the exit code alone says the start can do something; e.g. a job that resumes the holder takes away.`,
   "claude-bell": `axos claude-bell --session <Claude session id> [--project <p>] [--claude <path>]
   Wakes a Claude Code session started with claude --bg when mail comes for it (it has no other way to hear it while idle).`,
+  "opencode-bell": `axos opencode-bell --thread <OpenCode session> [--session <id>] [--project <p>] [--server <url>]
+  Wakes an idle OpenCode session when mail comes for it. Run it beside opencode serve; the server's password is read from
+  OPENCODE_SERVER_PASSWORD (or OPENCODE_PASSWORD), the server from --server or OPENCODE_SERVER_URL (default http://127.0.0.1:4096).`,
   "codex-bell": `axos codex-bell --thread <Codex session> [--session <id>] [--project <p>]
   Wakes an idle Codex started by hand when mail comes for it. axos codex does this for you.`,
 };
@@ -2127,6 +2336,12 @@ else if (cmd === "claude-bell") {
 }
 else if (cmd === "codex-bell") {
   await codexBell(process.argv.slice(3)).catch((e: Error) => {
+    console.error(e.message);
+    process.exit(1);
+  });
+}
+else if (cmd === "opencode-bell") {
+  await opencodeBell(process.argv.slice(3)).catch((e: Error) => {
     console.error(e.message);
     process.exit(1);
   });
@@ -2194,7 +2409,7 @@ else if (cmd === "trust") {
        axos undelivered [--since <date>] [--json]   messages that reached no reader, and why (the operator's)
        axos watch --role <owner>/<project>/<role> …   waits until a role of yours has mail nobody will read, and says why
        axos group get | set       the person's page groups, JSON in and out, for another tool
-       axos send --name <script> … | inbox --name <script> … | ask --name <script> … | asks [--json] | landed <remote>/<branch> | codex [<codex args>] | codex-bell --thread <id> | claude-bell --session <id>
+       axos send --name <script> … | inbox --name <script> … | ask --name <script> … | asks [--json] | landed <remote>/<branch> | codex [<codex args>] | codex-bell --thread <id> | opencode-bell --thread <id> | claude-bell --session <id>
        short forms: axos link <a> <b>… · axos unlink <a> <b>… · axos rename [<project>] <name>
        axos <command> --help says what a command does; axos send and inbox are for scripts, a person uses the page.
 environment: AXOS_CONFIG (the config file, default ~/.config/axos/config.json) · AXOS_TOKEN_FILE (this machine's token,

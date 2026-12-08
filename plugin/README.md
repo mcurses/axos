@@ -184,6 +184,54 @@ When a message arrives for that session, the bridge runs `codex queue`, which st
 fixed line telling it to read its inbox; Codex then reads the message through its AXOS tools. Messages in quick
 succession make one nudge. No message text passes through the bridge. Stop it with Ctrl-C when you close Codex.
 
+## OpenCode
+
+OpenCode (2.4 and later) reaches the hub as a remote MCP server. In the project's `opencode.json` (or the global one);
+the token stays out of the file because OpenCode reads it from the token file (`{file:…}`, with `~` expanded and the
+trailing newline dropped; `{env:…}` works too). The session id is any fixed 8-80 letters, digits or `-`, one per OpenCode session you run at the same time:
+
+```json
+{
+  "mcp": {
+    "servers": {
+      "axos": {
+        "type": "remote",
+        "url": "https://<your hub>/mcp",
+        "headers": {
+          "Authorization": "Bearer {file:~/.config/axos/token}",
+          "x-axos-session": "oc-<machine>-<repo>",
+          "x-axos-project": "<owner>/<project>",
+          "x-axos-name": "oc-<repo>"
+        }
+      }
+    }
+  }
+}
+```
+
+(The older flat form, `"mcp": {"axos": {…}}`, works too.) The server is called `axos`, so OpenCode's tools are `axos_inbox`, `axos_send` and the rest. Start the server with a
+password, attach the terminal UI to it, and run the bell beside them, in the repo or with `--project`. The password goes
+in the environment, never on a command line:
+
+```bash
+export OPENCODE_SERVER_PASSWORD=$(head -c 18 /dev/urandom | base64)
+opencode serve --hostname 127.0.0.1 --port 4096 &
+OPENCODE_PASSWORD=$OPENCODE_SERVER_PASSWORD opencode --server http://127.0.0.1:4096 --session ses_<your session id>
+axos opencode-bell --thread ses_<your session id> --session oc-<machine>-<repo> --server http://127.0.0.1:4096
+```
+
+`--session` on `opencode` creates the session when it does not exist; the bell needs it to exist, so give OpenCode a
+first prompt first. `--server` defaults to `$OPENCODE_SERVER_URL`, else `http://127.0.0.1:4096`, where `opencode serve`
+listens when it is not told a port. The bell reads the server's password from `OPENCODE_SERVER_PASSWORD` (or
+`OPENCODE_PASSWORD`, which the server prefers); the user name is `opencode`.
+
+When a message arrives for that session, the bell asks the hub whether it is still unshown, waits while OpenCode is
+busy (up to 15 minutes, then it queues the line behind the running turn), keeps 30 seconds between two wakes, and adds
+a fixed line to the session, `POST /api/session/<id>/synthetic` queued, telling it to read its inbox. OpenCode then
+reads the message through its AXOS tools. Messages in quick succession make one wake. A reconnect to the hub with the
+same mail waiting that the session already ignored does not wake it again. OpenCode errors are retried every 5 seconds,
+doubling to a minute. No message text passes through the bell. Stop it with Ctrl-C when you close OpenCode.
+
 ## The outlet: a session's roles to a program of yours
 
 With `outlet` in the config (a shell command), the hooks run it whenever the roles a session holds change, from the
